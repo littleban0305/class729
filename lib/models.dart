@@ -799,20 +799,95 @@ class ChromeProfile {
   String profileDir;
   String url;
   String keywords;
-  ChromeProfile({required this.name, required this.profileDir, this.url = '', this.keywords = ''});
+  /// 不用上課也會自動打開的時間（例如「12:40」，多個用逗號分開）
+  String times;
+  ChromeProfile({required this.name, required this.profileDir, this.url = '', this.keywords = '', this.times = ''});
 
   List<String> get keywordList =>
       keywords.split(RegExp(r'[,，、\s]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
 
+  /// 指定時間換成「一天中的第幾分鐘」（格式不對的略過）
+  List<int> get timeMinutes {
+    final result = <int>[];
+    for (final t in times.split(RegExp(r'[,，、\s]+'))) {
+      final p = t.trim().replaceAll('：', ':').split(':');
+      if (p.length != 2) continue;
+      final h = int.tryParse(p[0]);
+      final m = int.tryParse(p[1]);
+      if (h == null || m == null || h < 0 || h > 23 || m < 0 || m > 59) continue;
+      result.add(h * 60 + m);
+    }
+    return result;
+  }
+
   bool matches(String subject) => keywordList.any((k) => subject.contains(k));
 
-  Map<String, dynamic> toJson() => {'name': name, 'profileDir': profileDir, 'url': url, 'keywords': keywords};
+  Map<String, dynamic> toJson() =>
+      {'name': name, 'profileDir': profileDir, 'url': url, 'keywords': keywords, 'times': times};
 
   factory ChromeProfile.fromJson(Map<String, dynamic> json) => ChromeProfile(
         name: json['name'] as String? ?? '',
         profileDir: json['profileDir'] as String? ?? '',
         url: json['url'] as String? ?? '',
         keywords: json['keywords'] as String? ?? '',
+        times: json['times'] as String? ?? '',
       );
 }
 
+
+/// 自動大屏通知：指定時間或指定課程時，大屏自動跳出
+class AutoNotice {
+  String id;
+  bool enabled;
+  /// 'time'：指定時間；'lesson'：指定課程（課表科目名稱包含 subject）
+  String trigger;
+  /// 星期幾（1 = 星期一 … 7 = 星期日）；空的 = 每天
+  List<int> weekdays;
+  /// 指定時間（HH:mm）
+  String time;
+  /// 指定課程的科目關鍵字
+  String subject;
+  /// 顯示幾分鐘；0 = 指定時間：直到點掉為止／指定課程：整節課
+  int duration;
+  TeacherNotice notice;
+
+  AutoNotice({
+    required this.id,
+    this.enabled = true,
+    this.trigger = 'time',
+    List<int>? weekdays,
+    this.time = '08:00',
+    this.subject = '',
+    this.duration = 5,
+    TeacherNotice? notice,
+  })  : weekdays = weekdays ?? [],
+        notice = notice ?? TeacherNotice(id: '');
+
+  AutoNotice copy() => AutoNotice.fromJson(toJson());
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'enabled': enabled,
+        'trigger': trigger,
+        'weekdays': weekdays,
+        'time': time,
+        'subject': subject,
+        'duration': duration,
+        'notice': notice.toJson(),
+      };
+
+  factory AutoNotice.fromJson(Map<String, dynamic> json) => AutoNotice(
+        id: json['id'] as String? ?? '',
+        enabled: json['enabled'] as bool? ?? true,
+        trigger: json['trigger'] == 'lesson' ? 'lesson' : 'time',
+        weekdays: ((json['weekdays'] as List?) ?? const [])
+            .whereType<num>()
+            .map((e) => e.toInt())
+            .where((e) => e >= 1 && e <= 7)
+            .toList(),
+        time: json['time'] as String? ?? '08:00',
+        subject: json['subject'] as String? ?? '',
+        duration: (json['duration'] as num?)?.toInt() ?? 5,
+        notice: TeacherNotice.tryParse(json['notice']) ?? TeacherNotice(id: ''),
+      );
+}

@@ -15,6 +15,9 @@ final windowsUpdateStatus = ValueNotifier<String?>(null);
 
 bool _running = false;
 
+/// 更新前要先做的事（main.dart 設成「把還沒存完／還沒推上雲端的修改存完」），最多等 8 秒
+Future<void> Function()? beforeUpdateRestart;
+
 /// 版本比較：1.0.1+3 → [1, 0, 1, 3]
 List<int> _parse(String v) {
   final clean = v.trim().replaceFirst(RegExp(r'^[vV]'), '');
@@ -79,9 +82,21 @@ Future<String> checkWindowsUpdate({bool manual = false}) async {
       }
     }
     await sink.close();
+    // 下載不完整就不要更新（避免裝到壞掉的檔案）
+    if ((total > 0 && got != total) || got < 1024 * 1024) {
+      windowsUpdateStatus.value = null;
+      return '下載不完整（$got / $total），這次先不更新';
+    }
 
-    windowsUpdateStatus.value = '下載完成，即將重新啟動並更新…';
-    await Future<void>.delayed(const Duration(seconds: 2));
+    windowsUpdateStatus.value = '下載完成，正在存檔，即將重新啟動並更新…';
+    // 先把資料存完、推上雲端，再關掉 app
+    final flush = beforeUpdateRestart;
+    if (flush != null) {
+      try {
+        await flush().timeout(const Duration(seconds: 8));
+      } catch (_) {}
+    }
+    await Future<void>.delayed(const Duration(seconds: 1));
     final exe = Platform.resolvedExecutable;
     final appDir = File(exe).parent.path;
     // 用 PowerShell 腳本更新（比 bat 穩：中文路徑不會亂碼、解壓縮快、全程寫紀錄）
@@ -95,27 +110,49 @@ Future<String> checkWindowsUpdate({bool manual = false}) async {
       r"function Log($m) { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $m) -Encoding UTF8 }",
       "try {",
       "  Log '開始更新到 $tag'",
-      // 等舊的 app 關掉（最多 30 秒）
-      "  try { Wait-Process -Id $pid -Timeout 30 -ErrorAction SilentlyContinue } catch {}",
-      "  Start-Sleep -Milliseconds 800",
-      "  Log '舊版已關閉，開始解壓縮'",
+      "  \$exe = '${q(exe)}'",
+      "  \$stage = '${q('${tmp.path}\\new')}'",
+      // 1. 先解壓到暫存資料夾：zip 有問題就直接放棄，app 資料夾完全不會被動到
       r"  Add-Type -AssemblyName System.IO.Compression",
       r"  Add-Type -AssemblyName System.IO.Compression.FileSystem",
       "  \$zip = [System.IO.Compression.ZipFile]::OpenRead('${q(zip.path)}')",
-      "  \$dest = '${q(appDir)}'",
       r"  $n = 0",
-      r"  foreach ($e in $zip.Entries) {",
-      r"    $rel = $e.FullName -replace '/', '\'",
-      r"    if ($rel.EndsWith('\')) { continue }",
+      r"  try {",
+      r"    foreach ($e in $zip.Entries) {",
+      r"      $rel = $e.FullName -replace '/', '\'",
+      r"      if ($rel.EndsWith('\')) { continue }",
+      r"      $target = Join-Path $stage $rel",
+      r"      $dir = Split-Path $target -Parent",
+      r"      if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }",
+      r"      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)",
+      r"      $n++",
+      r"    }",
+      r"  } finally { $zip.Dispose() }",
+      r"  if (-not (Test-Path -LiteralPath (Join-Path $stage 'class_729.exe'))) { throw '新版 zip 裡沒有 class_729.exe' }",
+      "  Log (\"解壓到暫存資料夾完成，共 \" + \$n + \" 個檔案\")",
+      // 2. 等舊的 app 關掉（這個視窗，還有同一個資料夾開著的其他 729，最多 30 秒）
+      "  try { Wait-Process -Id $pid -Timeout 30 -ErrorAction SilentlyContinue } catch {}",
+      r"  for ($i = 0; $i -lt 30; $i++) {",
+      r"    $others = @(Get-Process -Name 'class_729' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })",
+      r"    if ($others.Count -eq 0) { break }",
+      r"    Start-Sleep -Seconds 1",
+      r"  }",
+      "  Start-Sleep -Milliseconds 800",
+      "  Log '舊版已關閉，開始覆蓋檔案'",
+      // 3. 蓋過舊檔（同一個資料夾、同一個 class_729.exe，所以桌面捷徑和工作列釘選都不用改）
+      "  \$dest = '${q(appDir)}'",
+      r"  $m = 0",
+      r"  $base = (Get-Item -LiteralPath $stage).FullName.TrimEnd('\')",
+      r"  foreach ($f in (Get-ChildItem -LiteralPath $base -Recurse -File)) {",
+      r"    $rel = $f.FullName.Substring($base.Length).TrimStart('\')",
       r"    $target = Join-Path $dest $rel",
       r"    $dir = Split-Path $target -Parent",
       r"    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }",
       // 檔案被占用時重試幾次
-      r"    for ($i = 0; $i -lt 10; $i++) { try { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true); break } catch { if ($i -eq 9) { throw }; Start-Sleep -Milliseconds 500 } }",
-      r"    $n++",
+      r"    for ($i = 0; $i -lt 20; $i++) { try { Copy-Item -LiteralPath $f.FullName -Destination $target -Force; break } catch { if ($i -eq 19) { throw }; Start-Sleep -Milliseconds 500 } }",
+      r"    $m++",
       r"  }",
-      r"  $zip.Dispose()",
-      "  Log (\"解壓縮完成，共 \" + \$n + \" 個檔案\")",
+      "  Log (\"覆蓋完成，共 \" + \$m + \" 個檔案\")",
       "  Start-Process -FilePath '${q(exe)}' -WorkingDirectory '${q(appDir)}'",
       "  Log '已重新打開 app'",
       "} catch {",

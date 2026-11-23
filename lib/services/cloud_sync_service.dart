@@ -64,7 +64,9 @@ class CloudSyncService {
       if (data['materialOpenDelay'] is num) 'materialOpenDelay': data['materialOpenDelay'],
       if (data['chromeProfiles'] is List) 'chromeProfiles': data['chromeProfiles'],
       if (data['policyText'] is String) 'policyText': data['policyText'],
+      'seatScores': seatScoresOf(data['seats']),
       'rewards': data['rewards'] ?? <dynamic>[],
+      'autoNotices': data['autoNotices'] ?? <dynamic>[],
       'lateThreshold': data['lateThreshold'] ?? '07:30',
       'testNow': data['testNow'],
       if (data['bigScreenExitPinVerifier'] is String &&
@@ -79,7 +81,27 @@ class CloudSyncService {
     return publicData;
   }
 
-  List<Map<String, dynamic>> _publicAttendanceToday(dynamic raw) {
+  /// 章數／國文分數另外存成 seatScores：{座號: {score, chineseScore}}。
+  /// 用 merge 寫入時只會改到有變的那幾位同學，大屏和教師後台同時改也不會互相蓋掉。
+  static Map<String, dynamic> seatScoresOf(dynamic seats) {
+    final result = <String, dynamic>{};
+    if (seats is! List) return result;
+    for (final e in seats.whereType<Map>()) {
+      final number = '${e['number'] ?? ''}'.trim();
+      if (number.isEmpty) continue;
+      result[number] = <String, dynamic>{
+        'score': (e['score'] as num?)?.toInt() ?? 0,
+        'chineseScore': (e['chineseScore'] as num?)?.toInt() ?? 0,
+      };
+    }
+    return result;
+  }
+
+  static List<Map<String, dynamic>> publicAttendanceToday(dynamic raw) => _publicAttendanceTodayOf(raw);
+
+  List<Map<String, dynamic>> _publicAttendanceToday(dynamic raw) => _publicAttendanceTodayOf(raw);
+
+  static List<Map<String, dynamic>> _publicAttendanceTodayOf(dynamic raw) {
     final today = DateTime.now();
     final dateKey =
         '${today.year.toString().padLeft(4, '0')}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
@@ -152,6 +174,35 @@ class CloudSyncService {
         .collection('private')
         .doc('state')
         .set(mergedPrivate, SetOptions(merge: true));
+  }
+
+  /// 只寫入有變的公開欄位（merge），沒改到的欄位不會被這台裝置的舊資料蓋掉
+  Future<void> pushPublicFields(String classId, Map<String, dynamic> fields) async {
+    final db = _db;
+    final id = _normalizeClassId(classId);
+    if (db == null) throw StateError('Firebase 尚未初始化');
+    if (id.isEmpty) throw StateError('請先設定班級代碼');
+    if (fields.isEmpty) return;
+    await _ensureWriteUser();
+    await _classes(db).doc(id).set({
+      ...fields,
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+  }
+
+  /// 只寫入有變的教師私有欄位（merge）
+  Future<void> pushPrivateFields(String classId, Map<String, dynamic> fields) async {
+    final db = _db;
+    final id = _normalizeClassId(classId);
+    if (db == null) throw StateError('Firebase 尚未初始化');
+    if (id.isEmpty) throw StateError('請先設定班級代碼');
+    if (fields.isEmpty) return;
+    await _ensureWriteUser();
+    await _classes(db).doc(id).collection('private').doc('state').set({
+      ...fields,
+      'teacherPassword': FieldValue.delete(),
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
   }
 
   Future<void> pushAttendanceToday(

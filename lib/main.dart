@@ -305,6 +305,8 @@ Future<void> main() async {
     // 讀取資料失敗也要能開起來，錯誤記在 729_error_log.txt
     _logError(error, stack);
   }
+  // 自動更新關掉 app 之前，先把還沒存完／還沒推上雲端的修改存完
+  beforeUpdateRestart = state.flushSave;
   runApp(SevenTwentyNineApp(state: state));
   // 準備 exe 旁邊的「頭像」資料夾（第一次會自動建立並放入目前的頭像和設定）
   unawaited(ExternalAvatars.init());
@@ -4638,6 +4640,34 @@ class _StudentCardState extends State<_StudentCard> with SingleTickerProviderSta
     super.dispose();
   }
 
+  /// 剛送出的登記（顯示在按鈕下面幾秒）
+  String? _reportMsg;
+  bool _reporting = false;
+
+  /// 任課老師登記不乖／遲到：直接送到教師後台
+  Future<void> _report(SeatData seat, String type) async {
+    if (_reporting) return;
+    setState(() {
+      _reporting = true;
+      _reportMsg = null;
+    });
+    final lesson = widget.state.currentLesson;
+    final ok = await widget.state.submitRegistration(
+      student: seat,
+      type: type,
+      note: lesson == null ? '' : '${lesson.subject}課',
+    );
+    if (!mounted) return;
+    final msg = ok ? '已傳給老師：$type' : '傳送失敗，請檢查網路';
+    setState(() {
+      _reporting = false;
+      _reportMsg = msg;
+    });
+    Future<void>.delayed(const Duration(seconds: 3), () {
+      if (mounted && _reportMsg == msg) setState(() => _reportMsg = null);
+    });
+  }
+
   /// 小組分數加減一分：畫面先變（蓋章動畫），背景再同步
   void _changeChinese(int delta) {
     setState(() => _lastDelta = delta);
@@ -4684,6 +4714,8 @@ class _StudentCardState extends State<_StudentCard> with SingleTickerProviderSta
         final hasName = seat.name.trim().isNotEmpty;
         final hairline = BorderSide(color: scheme.outline, width: AppTokens.hairline);
         final chinese = state.isChineseLessonNow;
+        // 上課中（班導的家政、班會課除外）不顯示章數
+        final hideStamps = state.hideStampPolicyNow;
 
         Widget section(String title, Widget child) => Padding(
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 18),
@@ -4868,7 +4900,7 @@ class _StudentCardState extends State<_StudentCard> with SingleTickerProviderSta
                         ],
                       ),
                     ),
-                  ] else
+                  ] else if (!hideStamps)
                   // 2. 章數＋3. 蓋章動畫
                   Padding(
                     padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
@@ -4900,6 +4932,45 @@ class _StudentCardState extends State<_StudentCard> with SingleTickerProviderSta
                       ],
                     ),
                   ),
+                  // 任課老師登記：按一下就傳給老師
+                  if (hasName)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 0, 24, 18),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text('登記（直接傳給老師）', style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant)),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+                                  onPressed: _reporting ? null : () => _report(seat, '秩序不佳'),
+                                  icon: const Icon(Icons.sentiment_dissatisfied_outlined),
+                                  label: const Text('不乖', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+                                  onPressed: _reporting ? null : () => _report(seat, '晚進教室'),
+                                  icon: const Icon(Icons.schedule),
+                                  label: const Text('遲到', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (_reportMsg != null) ...[
+                            const SizedBox(height: 8),
+                            Text(_reportMsg!,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: scheme.onSurface)),
+                          ],
+                        ],
+                      ),
+                    ),
                   if (seat.note.trim().isNotEmpty) section('備註', Text(seat.note, style: const TextStyle(fontSize: 15))),
                   const SizedBox(height: 6),
                 ],
@@ -5959,6 +6030,7 @@ class AdminPage extends StatelessWidget {
           tint: const Color(0xFFFFF8D6),
           tabs: [
             ('即時通知', () => TeacherNoticePage(state: state)),
+            ('自動通知', () => AutoNoticeAdminPage(state: state)),
             ('詢問', () => ChatPanel(state: state, from: 'teacher')),
             ('教材', () => MaterialAdminPage(state: state)),
             ('Chrome', () => ChromeAdminPage(state: state)),
@@ -6789,7 +6861,8 @@ class _BigScreenHomePageState extends State<BigScreenHomePage> {
       if (start < 0 || end < 0) continue;
       if (firstStart < 0 || start < firstStart) firstStart = start;
       if (end > lastEnd) lastEnd = end;
-      if (nowMin >= start && nowMin < end) return (name(e), '第 ${e.lesson + 1} 節・${e.endTime} 下課');
+      // 上課中只顯示課程名稱，下面不顯示節次和下課時間
+      if (nowMin >= start && nowMin < end) return (name(e), '');
     }
     final period = state.periodAt(now);
     if (period != null) return (period.text, '');
@@ -6925,7 +6998,7 @@ class _BigScreenHomePageState extends State<BigScreenHomePage> {
       alignment: WrapAlignment.center,
       children: [
         roundButton(AppIcons.dice, '選號機', null, onTap: _startPick),
-        roundButton(AppIcons.calendar, '課表', () => BigScreenTimetable(state: widget.state)),
+        roundButton(Icons.how_to_vote_outlined, '投票', () => VotePage(state: widget.state)),
         roundButton(AppIcons.book, '聯絡簿', null, onTap: () => showDiaryBook(context, widget.state)),
         roundButton(AppIcons.dashboard, '其他', null,
             onTap: () => showBottomCard<void>(context, (_) => BigScreenOtherMenu(state: widget.state))),
@@ -8223,14 +8296,58 @@ class _DiaryBookState extends State<_DiaryBook> with TickerProviderStateMixin {
     });
   }
 
-  Future<void> _add() async {
-    final text = _input.text.trim();
-    if (text.isEmpty) return;
+  /// 右上角「新增」：跳出視窗，打好按新增才會加到這一頁
+  Future<void> _openAddDialog() async {
+    _input.clear();
+    final text = await showDialog<String>(
+      context: context,
+      builder: (dc) {
+        void submit() {
+          final t = _input.text.trim();
+          if (t.isNotEmpty) Navigator.pop(dc, t);
+        }
+        return AlertDialog(
+          title: Text('新增聯絡事項（${shown.month}/${shown.day}）'),
+          content: SizedBox(
+            width: 560,
+            child: TextField(
+              controller: _input,
+              autofocus: true,
+              onSubmitted: (_) => submit(),
+              style: const TextStyle(fontSize: 24),
+              decoration: const InputDecoration(hintText: '寫下新的聯絡事項…'),
+            ),
+          ),
+          actionsPadding: const EdgeInsets.fromLTRB(24, 12, 24, 20),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dc), child: const Text('取消', style: TextStyle(fontSize: 18))),
+            FilledButton(onPressed: submit, child: const Text('新增', style: TextStyle(fontSize: 18))),
+          ],
+        );
+      },
+    );
+    if (text == null || text.isEmpty) return;
     await widget.state.saveDiaryEntries([
       ...widget.state.diaryEntries,
       DiaryEntry(date: _key(shown), tag: '一般', content: text),
     ]);
-    _input.clear();
+    if (mounted) setState(() {});
+  }
+
+  /// 按住事項拖曳換位置（只換這一天的順序，編號跟著變）
+  Future<void> _reorder(DateTime d, int oldIndex, int newIndex) async {
+    final day = _entries(d);
+    if (oldIndex < 0 || oldIndex >= day.length) return;
+    if (newIndex > oldIndex) newIndex--;
+    newIndex = newIndex.clamp(0, day.length - 1);
+    if (newIndex == oldIndex) return;
+    final moved = day.removeAt(oldIndex);
+    day.insert(newIndex, moved);
+    final key = _key(d);
+    var k = 0;
+    await widget.state.saveDiaryEntries([
+      for (final e in widget.state.diaryEntries) e.date == key ? day[k++] : e,
+    ]);
     if (mounted) setState(() {});
   }
 
@@ -8257,12 +8374,12 @@ class _DiaryBookState extends State<_DiaryBook> with TickerProviderStateMixin {
         ),
       );
 
-  /// 一整頁（上方裝訂、往上翻的筆記本）：日期抬頭＋聯絡事項，最後一行是輸入列
+  /// 一整頁（上方裝訂、往上翻的筆記本）：日期抬頭＋聯絡事項（右上角新增；按住拖曳換順序）
   Widget _page(DateTime d, {bool interactive = false}) {
     final entries = _entries(d);
     // 一頁的基本行數由設定的「聯絡簿文字大小」決定（100% = 6 行）；項目更多時自動縮小，全部塞進一頁
     final baseRows = (6 / widget.state.diaryTextScale).round().clamp(3, 12);
-    final rows = max(baseRows, entries.length + 1);
+    final rows = max(baseRows, entries.length);
     final lh = ((_pageH - _head - 84) / rows).clamp(40.0, 150.0);
     final fs = (lh * 0.48).clamp(16.0, 80.0); // 字只佔一行的一半左右，上下留白不擠
     return Container(
@@ -8302,72 +8419,32 @@ class _DiaryBookState extends State<_DiaryBook> with TickerProviderStateMixin {
                     ),
                   ),
                   Expanded(
-                    child: ListView(
-                      padding: EdgeInsets.zero,
-                      children: [
-                        for (var i = 0; i < entries.length; i++)
-                          _ruledRow(lh, Row(
+                    child: interactive
+                        ? ReorderableListView(
+                            padding: EdgeInsets.zero,
+                            buildDefaultDragHandles: false,
+                            onReorder: (o, n) => _reorder(d, o, n),
+                            proxyDecorator: (child, index, animation) => Material(
+                              color: _paper.withValues(alpha: 0.92),
+                              elevation: 6,
+                              borderRadius: BorderRadius.circular(8),
+                              child: child,
+                            ),
                             children: [
-                              SizedBox(
-                                width: fs * 1.8,
-                                child: Text('${i + 1}.', style: TextStyle(fontSize: fs, color: _muted)),
-                              ),
-                              Expanded(
-                                child: Text(entries[i].content,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: fs, fontWeight: FontWeight.w700, color: AppTokens.ink)),
-                              ),
-                              if (interactive)
-                                InkWell(
-                                  onTap: () => _remove(entries[i]),
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(6),
-                                    child: Icon(Icons.close, size: fs * 0.5, color: _muted),
-                                  ),
+                              for (var i = 0; i < entries.length; i++)
+                                ReorderableDelayedDragStartListener(
+                                  key: ObjectKey(entries[i]),
+                                  index: i,
+                                  child: _entryRow(lh, fs, i, entries[i], interactive: true),
                                 ),
                             ],
-                          )),
-                        // 輸入列：直接寫在下一條線上
-                        _ruledRow(lh, IgnorePointer(
-                          ignoring: !interactive,
-                          child: Row(
+                          )
+                        : ListView(
+                            padding: EdgeInsets.zero,
                             children: [
-                              SizedBox(
-                                width: fs * 1.8,
-                                child: Text('${entries.length + 1}.', style: TextStyle(fontSize: fs, color: _muted)),
-                              ),
-                              Expanded(
-                                child: TextField(
-                                  controller: interactive ? _input : null,
-                                  onSubmitted: (_) => _add(),
-                                  style: TextStyle(fontSize: fs, fontWeight: FontWeight.w700, color: AppTokens.ink),
-                                  decoration: const InputDecoration(
-                                    hintText: '寫下新的聯絡事項…',
-                                    isDense: true,
-                                    filled: false,
-                                    contentPadding: EdgeInsets.zero,
-                                    border: InputBorder.none,
-                                    enabledBorder: InputBorder.none,
-                                    focusedBorder: InputBorder.none,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              FilledButton(
-                                onPressed: _add,
-                                style: FilledButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 14),
-                                  minimumSize: const Size(0, 64),
-                                  textStyle: const TextStyle(fontSize: 30),
-                                ),
-                                child: const Text('新增'),
-                              ),
+                              for (var i = 0; i < entries.length; i++) _entryRow(lh, fs, i, entries[i]),
                             ],
                           ),
-                        )),
-                      ],
-                    ),
                   ),
                 ],
               ),
@@ -8376,10 +8453,25 @@ class _DiaryBookState extends State<_DiaryBook> with TickerProviderStateMixin {
               Positioned(
                 right: 14,
                 top: 14,
-                child: IconButton(
-                  tooltip: '關閉聯絡簿',
-                  onPressed: () => Navigator.pop(context),
-                  icon: const AppIcon(AppIcons.close, size: 30, color: AppTokens.ink),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: _openAddDialog,
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                        textStyle: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+                      ),
+                      icon: const Icon(Icons.add, size: 26),
+                      label: const Text('新增'),
+                    ),
+                    const SizedBox(width: 6),
+                    IconButton(
+                      tooltip: '關閉聯絡簿',
+                      onPressed: () => Navigator.pop(context),
+                      icon: const AppIcon(AppIcons.close, size: 30, color: AppTokens.ink),
+                    ),
+                  ],
                 ),
               ),
               // 翻頁：前一天在左下、後一天在右下（也可以上下滑）
@@ -8391,6 +8483,33 @@ class _DiaryBookState extends State<_DiaryBook> with TickerProviderStateMixin {
       ),
     );
   }
+
+  /// 一條聯絡事項（編號跟著順序）
+  Widget _entryRow(double lh, double fs, int i, DiaryEntry entry, {bool interactive = false}) => _ruledRow(
+        lh,
+        Row(
+          children: [
+            SizedBox(
+              width: fs * 1.8,
+              child: Text('${i + 1}.', style: TextStyle(fontSize: fs, color: _muted)),
+            ),
+            Expanded(
+              child: Text(entry.content,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: fs, fontWeight: FontWeight.w700, color: AppTokens.ink)),
+            ),
+            if (interactive)
+              InkWell(
+                onTap: () => _remove(entry),
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Icon(Icons.close, size: fs * 0.5, color: _muted),
+                ),
+              ),
+          ],
+        ),
+      );
 
   Widget _turnButton(String label, IconData icon, VoidCallback onTap) => IconButton(
         tooltip: label,
@@ -9419,19 +9538,22 @@ class BigScreenOtherMenu extends StatelessWidget {
             ),
           ),
         );
+    final hidePolicy = state.hideStampPolicyNow;
     // 從下方彈出的小視窗，2×2 排列
     return Wrap(
         spacing: 16,
         runSpacing: 16,
         alignment: WrapAlignment.center,
         children: [
-          tile(AppIcons.clipboardPen, '蓋章', () => StampPage(state: state), officer: true),
-          tile(Icons.casino_outlined, '懲罰抽籤', () => PunishmentDrawPage(state: state), officer: true),
-          tile(Icons.redeem_outlined, '兌換獎勵', () => RewardRedeemPage(state: state), officer: true),
+          // 上課中（班導的家政、班會課除外）不顯示蓋章政策相關的按鈕
+          if (!hidePolicy) ...[
+            tile(AppIcons.clipboardPen, '蓋章', () => StampPage(state: state), officer: true),
+            tile(Icons.casino_outlined, '懲罰抽籤', () => PunishmentDrawPage(state: state), officer: true),
+            tile(Icons.redeem_outlined, '兌換獎勵', () => RewardRedeemPage(state: state), officer: true),
+          ],
           tile(Icons.forum_outlined, '詢問', () => ChatPanel(state: state, from: 'bigscreen')),
-          tile(Icons.how_to_vote_outlined, '投票', () => VotePage(state: state)),
-          tile(Icons.public, 'Chrome', () => ChromePickerPage(state: state)),
-          tile(Icons.gavel_rounded, '政策', null, onTap: () => showPolicyPaper(context, state)),
+          tile(AppIcons.calendar, '課表', () => BigScreenTimetable(state: state)),
+          if (!hidePolicy) tile(Icons.gavel_rounded, '政策', null, onTap: () => showPolicyPaper(context, state)),
         ],
     );
   }
@@ -11191,7 +11313,9 @@ class _VotePageState extends State<VotePage> {
   final rightName = TextEditingController(text: '反對');
   bool started = false;
   int a = 0, b = 0;
-  int? lastTap; // 剛按的是哪一邊（給一點回饋）
+  /// 棄票
+  int c = 0;
+  int? lastTap; // 剛按的是哪一邊（給一點回饋；2 = 棄票）
 
   int get classSize => widget.state.students.length;
 
@@ -11206,6 +11330,7 @@ class _VotePageState extends State<VotePage> {
   void _reset({bool toMenu = false}) => setState(() {
         a = 0;
         b = 0;
+        c = 0;
         lastTap = null;
         started = false;
         if (toMenu) mode = null;
@@ -11280,8 +11405,8 @@ class _VotePageState extends State<VotePage> {
 
   // ── 共用：結果長條 ──
   Widget _result(ColorScheme scheme, {required bool editable}) {
-    final total = a + b;
-    final abstain = (classSize - total).clamp(0, 999);
+    final total = a + b + c;
+    final notVoted = (classSize - total).clamp(0, 999);
     Widget bar(String name, int n, Color color, void Function(int) set) {
       final ratio = classSize == 0 ? 0.0 : (n / classSize).clamp(0.0, 1.0);
       return Padding(
@@ -11348,11 +11473,34 @@ class _VotePageState extends State<VotePage> {
         const SizedBox(height: 18),
         bar(_l, a, _left, (v) => a = v),
         bar(_r, b, _right, (v) => b = v),
+        // 棄票：比較小的一行
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (editable) ...[
+              IconButton.outlined(
+                visualDensity: VisualDensity.compact,
+                onPressed: c <= 0 ? null : () => setState(() => c--),
+                icon: const Icon(Icons.remove, size: 18),
+              ),
+              const SizedBox(width: 6),
+            ],
+            Text('棄票 $c 票', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: scheme.onSurfaceVariant)),
+            if (editable) ...[
+              const SizedBox(width: 6),
+              IconButton.outlined(
+                visualDensity: VisualDensity.compact,
+                onPressed: total >= classSize ? null : () => setState(() => c++),
+                icon: const Icon(Icons.add, size: 18),
+              ),
+            ],
+          ],
+        ),
         const SizedBox(height: 10),
-        Text('全班 $classSize 人・已投 $total 票・未投 $abstain 人',
+        Text('全班 $classSize 人・已投 $total 票（含棄票 $c）・未投 $notVoted 人',
             textAlign: TextAlign.center, style: TextStyle(fontSize: 20, color: scheme.onSurfaceVariant)),
         const SizedBox(height: 14),
-        if (!editable || total > 0)
+        if (!editable || a + b > 0)
           Center(
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 12),
@@ -11370,7 +11518,7 @@ class _VotePageState extends State<VotePage> {
 
   // ── 自行投票 ──
   Widget _selfVote(ColorScheme scheme) {
-    final total = a + b;
+    final total = a + b + c;
     final done = classSize > 0 && total >= classSize;
     if (done) {
       return Column(
@@ -11428,6 +11576,26 @@ class _VotePageState extends State<VotePage> {
             ],
           ),
         ),
+        // 棄票：比較小的按鈕
+        Center(
+          child: SizedBox(
+            height: 56,
+            width: 200,
+            child: OutlinedButton.icon(
+              onPressed: () => setState(() {
+                c++;
+                lastTap = 2;
+              }),
+              style: OutlinedButton.styleFrom(
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+                side: BorderSide(color: scheme.outline, width: lastTap == 2 ? 3 : AppTokens.hairline),
+                textStyle: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+              ),
+              icon: const Icon(Icons.do_not_disturb_alt_outlined),
+              label: const Text('棄票'),
+            ),
+          ),
+        ),
         _bottomButtons(),
       ],
     );
@@ -11480,6 +11648,7 @@ class _VotePageState extends State<VotePage> {
                 mode = m;
                 a = 0;
                 b = 0;
+                c = 0;
                 lastTap = null;
                 started = false;
               }),
@@ -11535,8 +11704,16 @@ class LessonRatingWatcher extends StatefulWidget {
   State<LessonRatingWatcher> createState() => _LessonRatingWatcherState();
 }
 
-class _LessonRatingWatcherState extends State<LessonRatingWatcher> {
+class _LessonRatingWatcherState extends State<LessonRatingWatcher> with WindowListener {
   Timer? _timer;
+  /// 小視窗模式：大屏原本沒在最前面時，視窗縮成只有評分卡片那麼大（看不到軟體本身）
+  bool _compact = false;
+  static const _compactSize = Size(840, 500);
+  /// 縮成小視窗前的狀態，送出後還原
+  ({Rect bounds, bool maximized, bool fullScreen, bool visible})? _saved;
+  /// 送出後視窗是最小化的；下次老師把它叫回來時再放大成原本的樣子
+  bool _maximizeOnRestore = false;
+  bool _fullScreenOnRestore = false;
   /// 這次開機已經跳過（評分或關掉）的課，避免同一分鐘一直跳
   final _handled = <String>{};
   ({String key, String date, int lesson, String subject})? _due;
@@ -11551,13 +11728,36 @@ class _LessonRatingWatcherState extends State<LessonRatingWatcher> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _check());
     _timer = Timer.periodic(const Duration(seconds: 1), (_) => _check());
     widget.state.addListener(_onState);
+    if (widget.bringToFront && isDesktopPlatform) windowManager.addListener(this);
   }
 
   @override
   void dispose() {
     _timer?.cancel();
     widget.state.removeListener(_onState);
+    if (widget.bringToFront && isDesktopPlatform) windowManager.removeListener(this);
     super.dispose();
+  }
+
+  @override
+  void onWindowRestore() => unawaited(_applyRestoreSize());
+
+  @override
+  void onWindowFocus() => unawaited(_applyRestoreSize());
+
+  Future<void> _applyRestoreSize() async {
+    if (_compact || (!_maximizeOnRestore && !_fullScreenOnRestore)) return;
+    final full = _fullScreenOnRestore;
+    final max = _maximizeOnRestore;
+    _maximizeOnRestore = false;
+    _fullScreenOnRestore = false;
+    try {
+      if (full) {
+        await windowManager.setFullScreen(true);
+      } else if (max) {
+        await windowManager.maximize();
+      }
+    } catch (_) {}
   }
 
   // 資料變動時可能正在畫畫面，延到下一個畫面再檢查
@@ -11593,26 +11793,65 @@ class _LessonRatingWatcherState extends State<LessonRatingWatcher> {
     }
   }
 
-  /// 評分時把大屏視窗從最小化叫回來、固定在最上層；送出後取消固定
+  /// 評分時：
+  /// - 大屏本來就在最前面：直接蓋在軟體上（跟以前一樣）
+  /// - 大屏被最小化或在其他視窗後面：視窗縮成只有評分卡片的小視窗、固定在最上層，看不到軟體本身；
+  ///   送出後視窗直接收回（最小化），下次叫回來會恢復原本的大小
   Future<void> _bringToFront(bool on) async {
     if (!widget.bringToFront || !isDesktopPlatform) return;
     try {
       if (on) {
-        if (await windowManager.isMinimized()) await windowManager.restore();
+        final minimized = await windowManager.isMinimized();
+        final visible = await windowManager.isVisible();
+        final focused = await windowManager.isFocused();
+        if (!minimized && visible && focused) {
+          await windowManager.setAlwaysOnTop(true);
+          return;
+        }
+        _saved = (
+          bounds: await windowManager.getBounds(),
+          maximized: _maximizeOnRestore || await windowManager.isMaximized(),
+          fullScreen: _fullScreenOnRestore || await windowManager.isFullScreen(),
+          visible: visible,
+        );
+        _maximizeOnRestore = false;
+        _fullScreenOnRestore = false;
+        if (mounted) setState(() => _compact = true);
+        if (minimized) await windowManager.restore();
+        if (await windowManager.isFullScreen()) await windowManager.setFullScreen(false);
+        if (await windowManager.isMaximized()) await windowManager.unmaximize();
+        await windowManager.setMinimumSize(const Size(400, 300));
+        await windowManager.setSize(_compactSize);
+        await windowManager.center();
         await windowManager.show();
-        await windowManager.maximize();
         await windowManager.setAlwaysOnTop(true);
         await windowManager.focus();
       } else {
         await windowManager.setAlwaysOnTop(false);
+        if (!_compact) return;
+        final saved = _saved;
+        _saved = null;
+        // 先藏起來再還原大小，畫面上不會閃出整個軟體
+        await windowManager.hide();
+        await windowManager.setMinimumSize(const Size(900, 620));
+        if (saved != null) await windowManager.setBounds(saved.bounds);
+        if (mounted) setState(() => _compact = false);
+        if (saved == null || saved.visible) {
+          await windowManager.minimize();
+          _maximizeOnRestore = saved?.maximized ?? true;
+          _fullScreenOnRestore = saved?.fullScreen ?? false;
+        }
       }
-    } catch (_) {}
+    } catch (_) {
+      if (!on && mounted) setState(() => _compact = false);
+    }
   }
 
-  void _close() {
+  Future<void> _close() async {
     final d = _due;
     if (d != null) _handled.add(d.key);
-    setState(() => _due = null);
+    await _bringToFront(false);
+    if (mounted) setState(() => _due = null);
   }
 
   Future<void> _submit() async {
@@ -11638,6 +11877,23 @@ class _LessonRatingWatcherState extends State<LessonRatingWatcher> {
     if (d == null) return const SizedBox.shrink();
     final scheme = Theme.of(context).colorScheme;
     final shown = hover > 0 ? hover : stars;
+    final content = _card(scheme, shown);
+    if (_compact) {
+      // 小視窗：整個視窗只有評分卡片，後面的軟體完全蓋住；拖背景可以移動視窗
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onPanStart: (_) => windowManager.startDragging(),
+        child: ColoredBox(
+          color: scheme.surfaceContainerLowest,
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: FittedBox(fit: BoxFit.scaleDown, child: content),
+            ),
+          ),
+        ),
+      );
+    }
     return TweenAnimationBuilder<double>(
       key: ValueKey(d.key),
       tween: Tween(begin: 0, end: 1),
@@ -11649,8 +11905,13 @@ class _LessonRatingWatcherState extends State<LessonRatingWatcher> {
       child: Stack(
         children: [
           const Positioned.fill(child: ColoredBox(color: Color(0x99272343))),
-          Center(
-            child: Container(
+          Center(child: content),
+        ],
+      ),
+    );
+  }
+
+  Widget _card(ColorScheme scheme, int shown) => Container(
               width: 760,
               padding: const EdgeInsets.fromLTRB(48, 40, 48, 40),
               decoration: BoxDecoration(
@@ -11709,12 +11970,7 @@ class _LessonRatingWatcherState extends State<LessonRatingWatcher> {
                       ),
                     ],
                   ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+            );
 }
 
 // ───────────────────────── 教師後台：教師評分紀錄 ─────────────────────────
@@ -11986,6 +12242,14 @@ class _MaterialAutoOpenerState extends State<MaterialAutoOpener> {
       for (final p in state.chromeFor(next.subject)) {
         openChromeProfile(p);
       }
+    }
+    // Chrome 指定時間：不用上課也會打開（例如中午看影片）
+    for (final p in state.chromeProfiles) {
+      if (!p.timeMinutes.contains(nowMin)) continue;
+      final key = '${now.year}-${now.month}-${now.day}_chrome_${p.profileDir}_${p.url}_$nowMin';
+      if (_done.contains(key)) continue;
+      _done.add(key);
+      openChromeProfile(p);
     }
   }
 
@@ -12436,18 +12700,25 @@ class _ChromeRow {
   final TextEditingController dir;
   final TextEditingController url;
   final TextEditingController keywords;
+  final TextEditingController times;
   _ChromeRow(ChromeProfile p)
       : name = TextEditingController(text: p.name),
         dir = TextEditingController(text: p.profileDir),
         url = TextEditingController(text: p.url),
-        keywords = TextEditingController(text: p.keywords);
+        keywords = TextEditingController(text: p.keywords),
+        times = TextEditingController(text: p.times);
   ChromeProfile get value => ChromeProfile(
-      name: name.text.trim(), profileDir: dir.text.trim(), url: url.text.trim(), keywords: keywords.text.trim());
+      name: name.text.trim(),
+      profileDir: dir.text.trim(),
+      url: url.text.trim(),
+      keywords: keywords.text.trim(),
+      times: times.text.trim());
   void dispose() {
     name.dispose();
     dir.dispose();
     url.dispose();
     keywords.dispose();
+    times.dispose();
   }
 }
 
@@ -12517,7 +12788,7 @@ class _ChromeAdminPageState extends State<ChromeAdminPage> {
               Text('4. 最後那段（Default、Profile 1、Profile 2…）就是設定檔名稱，填到下面的欄位。', style: step),
               Text('5. 每個使用者都重複一次。填好後可以按右邊的 ▶ 試開看看。', style: step),
               SizedBox(height: 8),
-              Text('「課表科目」有填的話，會跟教材一起在下課後自動打開；不填就只能從大屏「其他 → Chrome」手動選。',
+              Text('「課表科目」有填的話，會跟教材一起在下課後自動打開。「指定時間」有填的話（例如 12:40，多個用逗號分開），不用上課也會在那個時間自動打開。',
                   style: TextStyle(fontSize: 14, height: 1.6, fontWeight: FontWeight.w700, color: AppTokens.ink)),
             ],
           ),
@@ -12551,6 +12822,8 @@ class _ChromeAdminPageState extends State<ChromeAdminPage> {
               Expanded(child: Text('網址（可不填）', style: TextStyle(fontWeight: FontWeight.w800))),
               SizedBox(width: 12),
               SizedBox(width: 160, child: Text('課表科目（可不填）', style: TextStyle(fontWeight: FontWeight.w800))),
+              SizedBox(width: 12),
+              SizedBox(width: 130, child: Text('指定時間（可不填）', style: TextStyle(fontWeight: FontWeight.w800))),
               SizedBox(width: 96),
             ],
           ),
@@ -12603,6 +12876,7 @@ class _ChromeAdminPageState extends State<ChromeAdminPage> {
                     _phoneField(rows[i].dir, 'Profile 1', '設定檔名稱'),
                     _phoneField(rows[i].url, 'https://…', '網址（可不填）'),
                     _phoneField(rows[i].keywords, '例如：數學', '課表科目（可不填）'),
+                    _phoneField(rows[i].times, '例如：12:40', '指定時間（可不填）'),
                   ]) ...[
                     const SizedBox(height: 8),
                     Padding(padding: const EdgeInsets.only(right: 8), child: f),
@@ -12628,6 +12902,8 @@ class _ChromeAdminPageState extends State<ChromeAdminPage> {
                 _field(rows[i].url, 'https://…'),
                 const SizedBox(width: 12),
                 _field(rows[i].keywords, '例如：數學', width: 160),
+                const SizedBox(width: 12),
+                _field(rows[i].times, '例如：12:40', width: 130),
                 IconButton(
                   tooltip: '試開看看',
                   onPressed: () async {
@@ -13092,3 +13368,419 @@ class ExternalAvatars {
   }
 }
 
+
+// ───────────────────────── 自動大屏通知 ─────────────────────────
+
+/// 大屏最上層的通知：教師即時通知優先，沒有的話顯示時間到的自動通知（每 10 秒檢查一次）
+class BigScreenNoticeLayer extends StatefulWidget {
+  final AppState state;
+  const BigScreenNoticeLayer({super.key, required this.state});
+
+  @override
+  State<BigScreenNoticeLayer> createState() => _BigScreenNoticeLayerState();
+}
+
+class _BigScreenNoticeLayerState extends State<BigScreenNoticeLayer> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = widget.state;
+    return AnimatedBuilder(
+      animation: state,
+      builder: (context, _) {
+        if (state.showTeacherNotice) {
+          return TeacherNoticeOverlay(notice: state.teacherNotice!, onClose: state.dismissTeacherNotice);
+        }
+        final auto = state.activeAutoNotice;
+        if (auto != null) {
+          return TeacherNoticeOverlay(notice: auto, onClose: () => state.dismissAutoNotice(auto.id));
+        }
+        return const SizedBox.shrink();
+      },
+    );
+  }
+}
+
+const _autoNoticeWeekdayNames = ['一', '二', '三', '四', '五', '六', '日'];
+const _autoNoticeDurations = [1, 3, 5, 10, 15, 30, 60, 0];
+
+String _autoNoticeDurationText(AutoNotice n, int d) {
+  if (d > 0) return '$d 分鐘';
+  return n.trigger == 'lesson' ? '整節課' : '直到點掉';
+}
+
+String _autoNoticeSummary(AutoNotice n) {
+  final days = n.weekdays.isEmpty
+      ? '每天'
+      : '每週${(n.weekdays.toList()..sort()).map((d) => _autoNoticeWeekdayNames[d - 1]).join('、')}';
+  final when = n.trigger == 'lesson' ? '「${n.subject}」課開始' : n.time;
+  return '$days・$when・${_autoNoticeDurationText(n, n.duration)}';
+}
+
+/// 教師後台：設定特定時間或特定課程自動跳出的大屏通知
+class AutoNoticeAdminPage extends StatelessWidget {
+  final AppState state;
+  const AutoNoticeAdminPage({super.key, required this.state});
+
+  Future<void> _edit(BuildContext context, {int? index}) async {
+    final initial = index == null
+        ? AutoNotice(id: DateTime.now().microsecondsSinceEpoch.toString())
+        : state.autoNotices[index].copy();
+    final result = await showDialog<AutoNotice>(
+      context: context,
+      builder: (_) => _AutoNoticeEditor(state: state, initial: initial),
+    );
+    if (result == null) return;
+    final list = [...state.autoNotices];
+    if (index == null) {
+      list.add(result);
+    } else {
+      list[index] = result;
+    }
+    await state.saveAutoNotices(list);
+  }
+
+  Future<void> _delete(BuildContext context, int index) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('刪除這則自動通知？'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('刪除')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await state.saveAutoNotices([...state.autoNotices]..removeAt(index));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return AnimatedBuilder(
+      animation: state,
+      builder: (context, _) {
+        final list = state.autoNotices;
+        return ListView(
+          padding: _isPhone(context) ? const EdgeInsets.fromLTRB(12, 12, 12, 24) : const EdgeInsets.fromLTRB(24, 20, 24, 32),
+          children: [
+            Text(
+              '時間到或指定的課開始時，大屏會自動跳出通知（依大屏的時間，測試時間也算）。'
+              '大屏點叉叉就會關掉，下次時間到會再跳出來。老師的即時通知會優先顯示。',
+              style: TextStyle(color: scheme.onSurfaceVariant),
+            ),
+            const SizedBox(height: 16),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: FilledButton.icon(
+                onPressed: () => _edit(context),
+                icon: const Icon(Icons.add),
+                label: const Text('新增自動通知'),
+              ),
+            ),
+            const SizedBox(height: 16),
+            if (list.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 32),
+                child: Center(child: Text('還沒有自動通知', style: TextStyle(color: scheme.onSurfaceVariant))),
+              ),
+            for (var i = 0; i < list.length; i++)
+              Card(
+                margin: const EdgeInsets.only(bottom: 12),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: InkWell(
+                          onTap: () => _edit(context, index: i),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(_autoNoticeSummary(list[i]),
+                                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+                                const SizedBox(height: 4),
+                                Text(
+                                  list[i].notice.text.trim().isEmpty ? '（沒有內容）' : list[i].notice.text.trim(),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(color: scheme.onSurfaceVariant),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      Switch(
+                        value: list[i].enabled,
+                        onChanged: (v) {
+                          final next = [for (final n in list) n.copy()];
+                          next[i].enabled = v;
+                          state.saveAutoNotices(next);
+                        },
+                      ),
+                      IconButton(
+                        tooltip: '修改',
+                        onPressed: () => _edit(context, index: i),
+                        icon: const Icon(Icons.edit_outlined),
+                      ),
+                      IconButton(
+                        tooltip: '刪除',
+                        onPressed: () => _delete(context, i),
+                        icon: const Icon(Icons.delete_outline),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _AutoNoticeEditor extends StatefulWidget {
+  final AppState state;
+  final AutoNotice initial;
+  const _AutoNoticeEditor({required this.state, required this.initial});
+
+  @override
+  State<_AutoNoticeEditor> createState() => _AutoNoticeEditorState();
+}
+
+class _AutoNoticeEditorState extends State<_AutoNoticeEditor> {
+  static const _colors = [0xFF272343, 0xFFE53935, 0xFF1E6FD9, 0xFF2E9E5B, 0xFFF08C00, 0xFF8E44AD];
+
+  late final AutoNotice n = widget.initial.copy();
+  late final TextEditingController text = TextEditingController(text: widget.initial.notice.text);
+  late final TextEditingController subject = TextEditingController(text: widget.initial.subject);
+  late NoticeStyle style =
+      widget.initial.notice.spans.isNotEmpty ? widget.initial.notice.spans.first.style : const NoticeStyle();
+  late String align = widget.initial.notice.align;
+
+  @override
+  void dispose() {
+    text.dispose();
+    subject.dispose();
+    super.dispose();
+  }
+
+  List<String> get _subjects {
+    final set = <String>{};
+    for (final e in widget.state.scheduleEntries) {
+      final s = e.subject.trim();
+      if (s.isNotEmpty) set.add(s);
+    }
+    return set.toList()..sort();
+  }
+
+  bool get _valid => text.text.trim().isNotEmpty && (n.trigger == 'time' || subject.text.trim().isNotEmpty);
+
+  Future<void> _pickTime() async {
+    final parts = n.time.split(':');
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(
+        hour: int.tryParse(parts.isNotEmpty ? parts[0] : '') ?? 8,
+        minute: int.tryParse(parts.length > 1 ? parts[1] : '') ?? 0,
+      ),
+    );
+    if (picked == null) return;
+    setState(() => n.time = '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}');
+  }
+
+  void _done() {
+    // 原本有多種格式的內容沒改字的話保留原格式；改了字就用這裡選的格式
+    final keepRich = text.text == widget.initial.notice.text && widget.initial.notice.spans.length > 1;
+    n.subject = subject.text.trim();
+    n.notice = TeacherNotice(
+      id: '',
+      spans: keepRich ? widget.initial.notice.copy().spans : [NoticeSpan(text.text, style)],
+      align: align,
+    );
+    Navigator.pop(context, n);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final subjects = _subjects;
+    Widget label(String t) => Padding(
+          padding: const EdgeInsets.only(top: 16, bottom: 8),
+          child: Text(t, style: const TextStyle(fontWeight: FontWeight.w800)),
+        );
+    return AlertDialog(
+      title: Text(widget.initial.notice.text.isEmpty ? '新增自動通知' : '修改自動通知'),
+      content: SizedBox(
+        width: 520,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(value: 'time', label: Text('指定時間'), icon: Icon(Icons.schedule)),
+                  ButtonSegment(value: 'lesson', label: Text('指定課程'), icon: Icon(Icons.menu_book_outlined)),
+                ],
+                selected: {n.trigger},
+                onSelectionChanged: (v) => setState(() => n.trigger = v.first),
+              ),
+              label('星期（都不選 = 每天）'),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (var d = 1; d <= 7; d++)
+                    FilterChip(
+                      label: Text(_autoNoticeWeekdayNames[d - 1]),
+                      selected: n.weekdays.contains(d),
+                      onSelected: (on) => setState(() {
+                        if (on) {
+                          n.weekdays.add(d);
+                        } else {
+                          n.weekdays.remove(d);
+                        }
+                      }),
+                    ),
+                ],
+              ),
+              if (n.trigger == 'time') ...[
+                label('時間'),
+                OutlinedButton.icon(
+                  onPressed: _pickTime,
+                  icon: const Icon(Icons.access_time),
+                  label: Text(n.time, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+                ),
+              ] else ...[
+                label('課程（課表科目名稱包含這幾個字就算，例如「國文」）'),
+                TextField(
+                  controller: subject,
+                  onChanged: (_) => setState(() {}),
+                  decoration: const InputDecoration(isDense: true, hintText: '科目名稱'),
+                ),
+                if (subjects.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final s in subjects)
+                        ActionChip(
+                          label: Text(s),
+                          onPressed: () => setState(() => subject.text = s),
+                        ),
+                    ],
+                  ),
+                ],
+              ],
+              label('顯示多久'),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final d in _autoNoticeDurations)
+                    ChoiceChip(
+                      label: Text(_autoNoticeDurationText(n, d)),
+                      selected: n.duration == d,
+                      onSelected: (_) => setState(() => n.duration = d),
+                    ),
+                ],
+              ),
+              label('通知內容'),
+              TextField(
+                controller: text,
+                onChanged: (_) => setState(() {}),
+                minLines: 3,
+                maxLines: 6,
+                decoration: const InputDecoration(hintText: '要在大屏顯示的文字'),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 4,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  IconButton(
+                    tooltip: '縮小',
+                    onPressed: () => setState(() => style = style.copyWith(size: (style.size - 8).clamp(16.0, 240.0))),
+                    icon: const Icon(Icons.text_decrease),
+                  ),
+                  SizedBox(
+                    width: 40,
+                    child: Text('${style.size.round()}',
+                        textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w800)),
+                  ),
+                  IconButton(
+                    tooltip: '放大',
+                    onPressed: () => setState(() => style = style.copyWith(size: (style.size + 8).clamp(16.0, 240.0))),
+                    icon: const Icon(Icons.text_increase),
+                  ),
+                  IconButton(
+                    tooltip: '粗體',
+                    isSelected: style.bold,
+                    onPressed: () => setState(() => style = style.copyWith(bold: !style.bold)),
+                    style: IconButton.styleFrom(backgroundColor: style.bold ? AppTokens.accent : null),
+                    icon: const Icon(Icons.format_bold),
+                  ),
+                  for (final a in const [
+                    ('left', Icons.format_align_left),
+                    ('center', Icons.format_align_center),
+                    ('right', Icons.format_align_right),
+                  ])
+                    IconButton(
+                      isSelected: align == a.$1,
+                      onPressed: () => setState(() => align = a.$1),
+                      style: IconButton.styleFrom(backgroundColor: align == a.$1 ? AppTokens.accent : null),
+                      icon: Icon(a.$2),
+                    ),
+                  for (final c in _colors)
+                    InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: () => setState(() => style = style.copyWith(color: c)),
+                      child: Container(
+                        width: 28,
+                        height: 28,
+                        margin: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          color: Color(c),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: style.color == c ? scheme.onSurface : scheme.outlineVariant,
+                            width: style.color == c ? 3 : 1,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(onPressed: _valid ? _done : null, child: const Text('儲存')),
+      ],
+    );
+  }
+}

@@ -7,6 +7,7 @@ import 'firebase_config_flag.dart';
 import 'models.dart';
 import 'main.dart'
     show
+        BigScreenNoticeLayer,
         MainShell,
         ReminderPresentation,
         LotteryPage,
@@ -267,18 +268,8 @@ class _BigScreenDeviceShellState extends State<BigScreenDeviceShell> {
             Positioned.fill(child: LessonRatingWatcher(state: widget.state, bringToFront: !preview)),
             // 下課後自動打開下一節的教材資料夾（看不見）；預覽時不開
             if (!preview) Positioned(left: 0, top: 0, child: MaterialAutoOpener(state: widget.state)),
-            // 教師即時通知：蓋在最上層，只有大屏點叉叉或灰色背景才會關
-            Positioned.fill(
-              child: AnimatedBuilder(
-                animation: widget.state,
-                builder: (context, _) => widget.state.showTeacherNotice
-                    ? TeacherNoticeOverlay(
-                        notice: widget.state.teacherNotice!,
-                        onClose: widget.state.dismissTeacherNotice,
-                      )
-                    : const SizedBox.shrink(),
-              ),
-            ),
+            // 教師即時通知＋自動通知：蓋在最上層，只有大屏點叉叉或灰色背景才會關
+            Positioned.fill(child: BigScreenNoticeLayer(state: widget.state)),
           ],
         ),
       ),

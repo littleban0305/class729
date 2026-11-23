@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -23,6 +24,8 @@ class AppState extends ChangeNotifier {
   static const _policyTextKey = 'policyText';
   static const _materialOpenDelayKey = 'materialOpenDelay';
   static const _rewardsKey = 'rewards';
+  static const _autoNoticesKey = 'autoNotices';
+  static const _dismissedAutoNoticesKey = 'dismissedAutoNotices';
   static const _lessonRatingsKey = 'lessonRatings';
   static const _dismissedNoticeKey = 'dismissedNoticeId';
   static const _notifSeenKey = 'notifSeenAt';
@@ -51,8 +54,6 @@ class AppState extends ChangeNotifier {
   StreamSubscription<Map<String, dynamic>?>? _publicCloudSubscription;
   StreamSubscription<Map<String, dynamic>?>? _teacherCloudSubscription;
   StreamSubscription<List<Map<String, dynamic>>>? _registrationSubscription;
-  bool _seatMutationPending = false;
-  DateTime? _ignorePublicCloudUntil;
   String _watchedPublicClassId = '';
   String _watchedTeacherClassId = '';
   String? cloudSyncError;
@@ -160,6 +161,10 @@ class AppState extends ChangeNotifier {
   String policyText = '';
   /// 兌換獎勵的項目（教師後台管理）
   List<RewardItem> rewards = [];
+  /// 自動大屏通知（教師後台設定：指定時間或指定課程自動跳出）
+  List<AutoNotice> autoNotices = [];
+  /// 這台大屏已經關掉的自動通知（每次出現一個 key，只存在本機）
+  List<String> dismissedAutoNotices = [];
   /// 教師評分紀錄（每節課 1～5 顆星）：{id, date, lesson, subject, stars, at}
   List<Map<String, dynamic>> lessonRatings = [];
   /// 這台大屏已經關掉的通知 id（只存在本機，不同步）
@@ -228,6 +233,14 @@ class AppState extends ChangeNotifier {
             .map((e) => RewardItem.fromJson(Map<String, dynamic>.from(e)))
             .toList();
       }
+      final an = prefs.getString(_autoNoticesKey);
+      if (an != null) {
+        autoNotices = (jsonDecode(an) as List)
+            .whereType<Map>()
+            .map((e) => AutoNotice.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+      }
+      dismissedAutoNotices = prefs.getStringList(_dismissedAutoNoticesKey) ?? [];
     } catch (_) {}
     final timePeriodsRaw = prefs.getString(_timePeriodsKey);
     if (timePeriodsRaw != null) {
@@ -250,6 +263,7 @@ class AppState extends ChangeNotifier {
     officerPinVerifier = prefs.getString(_officerPinVerifierKey) ?? '';
     lateThreshold = prefs.getString(_lateThresholdKey) ?? '07:30';
     darkMode = prefs.getBool(_darkModeKey) ?? false;
+    _loadSyncBases(prefs);
     final testNowRaw = prefs.getString(_testNowKey);
     testNow = testNowRaw == null ? null : DateTime.tryParse(testNowRaw);
 
@@ -344,6 +358,10 @@ class AppState extends ChangeNotifier {
     _syncTeacherCloudListener();
     _syncRegistrationListener();
     notifyListeners();
+    // 上次關掉前還沒推上雲端的修改，開啟後補推（只推有變的欄位）
+    if (cloudSyncEnabled && classId.isNotEmpty && (_pubBase != null || _privBase != null)) {
+      unawaited(_save());
+    }
   }
 
   void _syncPublicCloudListener() {
@@ -364,15 +382,14 @@ class AppState extends ChangeNotifier {
       (data) {
         if (data == null) return;
         if (_hasUnsyncedChanges) {
-          // 自己的修改還在同步：先記著，同步完再套用最新的這份
+          // 自己的修改還在同步：先記著，同步完再套用最新的這份（不會丟掉）
           _skippedPublicData = data;
           return;
         }
-        if (_seatMutationPending || (_ignorePublicCloudUntil?.isAfter(DateTime.now()) ?? false)) return;
         cloudSyncError = null;
         lastCloudSyncAt = DateTime.now();
         if (deviceRole == 'teacher') {
-          unawaited(_applyPublicSeatScores(data));
+          unawaited(_applyPublicForTeacher(data));
         } else {
           unawaited(applyPublicCloudData(data));
         }
@@ -382,38 +399,6 @@ class AppState extends ChangeNotifier {
         notifyListeners();
       },
     );
-  }
-
-  /// 教師後台：用雲端公開資料裡的章數更新自己的座位（只改章數，不動名字、位置）
-  Future<void> _applyPublicSeatScores(Map<String, dynamic> data) async {
-    final raw = data['seats'];
-    if (raw is! List) return;
-    final scores = <String, int>{};
-    final chinese = <String, int>{};
-    for (final e in raw.whereType<Map>()) {
-      final number = '${e['number'] ?? ''}';
-      final score = e['score'];
-      if (number.isNotEmpty && score is num) scores[number] = score.toInt();
-      final c = e['chineseScore'];
-      if (number.isNotEmpty && c is num) chinese[number] = c.toInt();
-    }
-    var changed = false;
-    for (final seat in seats) {
-      final s = scores[seat.number];
-      if (s != null && s != seat.score) {
-        seat.score = s;
-        changed = true;
-      }
-      final c = chinese[seat.number];
-      if (c != null && c != seat.chineseScore) {
-        seat.chineseScore = c;
-        changed = true;
-      }
-    }
-    if (!changed) return;
-    // 存到本機和教師的雲端資料，這樣下次打開也是最新的章數
-    await _save();
-    notifyListeners();
   }
 
   void _syncTeacherCloudListener() {
@@ -436,11 +421,9 @@ class AppState extends ChangeNotifier {
           _skippedTeacherData = data;
           return;
         }
-        if (_seatMutationPending) return;
         cloudSyncError = null;
         lastCloudSyncAt = DateTime.now();
-        _applyImportedData(data, preserveTestNow: true);
-        notifyListeners();
+        unawaited(_applyPrivateForTeacher(data));
       },
       onError: (Object error, StackTrace stack) {
         cloudSyncError = error.toString();
@@ -466,14 +449,15 @@ class AppState extends ChangeNotifier {
         changed = true;
       }
       if (changed) {
-        unawaited(_save(syncCloud: false));
-        notifyListeners();
+        // 大屏送來的登記／蓋章紀錄也存進教師的雲端資料
+        unawaited(_save());
       }
     });
   }
 
   @override
   void dispose() {
+    _cloudRetryTimer?.cancel();
     _publicCloudSubscription?.cancel();
     _publicCloudSubscription = null;
     _teacherCloudSubscription?.cancel();
@@ -484,8 +468,9 @@ class AppState extends ChangeNotifier {
   }
 
   // ── 先預覽再同步 ──
-  // _save() 會先通知畫面更新，存檔和推上雲端改在背景做（多次修改會合併成一次），
+  // _save() 會先通知畫面更新，存檔和推上雲端改在背景做（0.2 秒內的多次修改會合併成一次），
   // 所以按下蓋章等按鈕時畫面馬上變，不用等網路。
+  // 只推「這台裝置真的改過」的欄位（和上次同步的內容比對），不會用舊資料把別台的修改蓋掉。
   Timer? _saveTimer;
   bool _localDirty = false;
   bool _cloudDirty = false;
@@ -501,7 +486,7 @@ class AppState extends ChangeNotifier {
     if (syncCloud) _cloudDirty = true;
     notifyListeners();
     _saveTimer?.cancel();
-    _saveTimer = Timer(const Duration(milliseconds: 150), () => unawaited(flushSave()));
+    _saveTimer = Timer(const Duration(milliseconds: 200), () => unawaited(flushSave()));
     return Future<void>.value();
   }
 
@@ -521,17 +506,18 @@ class AppState extends ChangeNotifier {
     final teacher = _skippedTeacherData;
     _skippedPublicData = null;
     _skippedTeacherData = null;
-    if (teacher != null && deviceRole == 'teacher') {
-      _applyImportedData(teacher, preserveTestNow: true);
-      notifyListeners();
-    }
-    if (pub != null) {
-      if (deviceRole == 'teacher') {
-        unawaited(_applyPublicSeatScores(pub));
-      } else if (deviceRole == 'bigscreen') {
-        unawaited(applyPublicCloudData(pub));
+    unawaited(() async {
+      if (teacher != null && deviceRole == 'teacher') {
+        await _applyPrivateForTeacher(teacher);
       }
-    }
+      if (pub != null) {
+        if (deviceRole == 'teacher') {
+          await _applyPublicForTeacher(pub);
+        } else if (deviceRole == 'bigscreen') {
+          await applyPublicCloudData(pub);
+        }
+      }
+    }());
   }
 
   Future<void> _runSaveLoop() async {
@@ -564,6 +550,7 @@ class AppState extends ChangeNotifier {
     await prefs.setString(_chromeProfilesKey, jsonEncode(chromeProfiles.map((e) => e.toJson()).toList()));
     await prefs.setString(_policyTextKey, policyText);
     await prefs.setString(_rewardsKey, jsonEncode(rewards.map((e) => e.toJson()).toList()));
+    await prefs.setString(_autoNoticesKey, jsonEncode(autoNotices.map((e) => e.toJson()).toList()));
     await prefs.setString(_lessonRatingsKey, jsonEncode(lessonRatings));
     await prefs.setString(_scheduleKey, jsonEncode(scheduleEntries.map((e) => e.toJson()).toList()));
     await prefs.setString(_attendanceKey, jsonEncode(attendanceRecords.map((e) => e.toJson()).toList()));
@@ -573,65 +560,190 @@ class AppState extends ChangeNotifier {
     await prefs.setString(_weeklySelectionsKey, jsonEncode(weeklySelections.map((e) => e.toJson()).toList()));
     await prefs.setString(_bigScreenExitPinVerifierKey, bigScreenExitPinVerifier);
     await prefs.setString(_officerPinVerifierKey, officerPinVerifier);
+    await prefs.setBool(_darkModeKey, darkMode);
+    await prefs.setString(_lateThresholdKey, lateThreshold);
+    if (testNow == null) {
+      await prefs.remove(_testNowKey);
+    } else {
+      await prefs.setString(_testNowKey, testNow!.toIso8601String());
+    }
     if (syncCloud && cloudSyncEnabled && classId.isNotEmpty) {
-      final snapshot = exportData();
       if (deviceRole == 'teacher') {
-        await _pushTeacherSnapshot(snapshot);
+        await _pushTeacherSnapshot();
       } else if (deviceRole == 'bigscreen') {
-        await _pushBigScreenSnapshot(snapshot);
+        await _pushBigScreenSnapshot();
       }
     }
   }
 
-  Future<void> _pushTeacherSnapshot(Map<String, dynamic> snapshot) async {
+  Future<void> _ensureCloudSession(String who) async {
+    final authError = await AuthService().ensureFirebaseSession();
+    if (authError != null) throw Exception('$who雲端登入失敗：$authError');
+    final normalizedId = _normalizeClassId(classId);
+    if (normalizedId != classId) {
+      classId = normalizedId;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_classIdKey, classId);
+    }
+  }
+
+  /// 教師後台：只推自己改過的欄位。私有資料和上次同步的私有內容比；公開資料和上次看到的公開內容比。
+  Future<void> _pushTeacherSnapshot() async {
     try {
-      final authError = await AuthService().ensureFirebaseSession();
-      if (authError != null) throw Exception('教師雲端登入失敗：$authError');
-      final normalizedId = _normalizeClassId(classId);
-      if (normalizedId != classId) {
-        classId = normalizedId;
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(_classIdKey, classId);
+      await _ensureCloudSession('教師');
+      final raw = exportData();
+      final privH = _privateHashesOf(raw);
+      final privBase = _privBase;
+      final privChangedKeys = <String>{
+        for (final k in privH.keys)
+          if (privBase == null || privBase[k] != privH[k]) k,
+      };
+      final pubRaw = _localPublicRaw(raw);
+      final pubH = _publicHashesOf(pubRaw);
+      final pubBase = _pubBase;
+      final pubChanged = <String>[];
+      for (final k in pubH.keys) {
+        bool changed;
+        if (k.startsWith(_attendancePrefix)) {
+          // 今日簽到：大屏也會寫，教師只有自己改過簽到紀錄才推
+          changed = privBase == null || privChangedKeys.contains('attendanceRecords');
+        } else if (pubBase != null) {
+          changed = pubBase[k] != pubH[k];
+        } else if (privBase != null) {
+          final privKey = k == 'seats' ? 'seatLayout' : k;
+          changed = !privH.containsKey(privKey) || privChangedKeys.contains(privKey);
+        } else {
+          changed = true;
+        }
+        if (changed) pubChanged.add(k);
       }
+      final pubPayload = _publicPayload(pubRaw, pubChanged, skipEmptyPins: pubBase == null);
+      final privPayload = <String, dynamic>{
+        for (final f in _privateFields)
+          if (privChangedKeys.contains(f)) f: raw[f],
+      };
       await Future.wait([
-        cloud.pushState(classId, snapshot),
-        cloud.pushPublicDiary(classId, snapshot),
-      ]);
+        if (pubPayload.isNotEmpty) cloud.pushPublicFields(classId, pubPayload),
+        if (privPayload.isNotEmpty) cloud.pushPrivateFields(classId, privPayload),
+      ]).timeout(_cloudPushTimeout);
+      if (privBase == null) {
+        _privBase = Map<String, String>.from(privH);
+      } else {
+        for (final k in privChangedKeys) {
+          final v = privH[k];
+          if (v == null) {
+            privBase.remove(k);
+          } else {
+            privBase[k] = v;
+          }
+        }
+      }
+      if (pubBase != null) {
+        for (final k in pubChanged) {
+          pubBase[k] = pubH[k]!;
+        }
+      } else if (pubChanged.length == pubH.length) {
+        _pubBase = Map<String, String>.from(pubH);
+      }
+      if (pubPayload.isNotEmpty || privPayload.isNotEmpty || privBase == null) {
+        await _persistSyncBases();
+      }
       cloudSyncError = null;
       lastCloudSyncAt = DateTime.now();
       notifyListeners();
     } catch (error) {
       cloudSyncError = error.toString();
+      _scheduleCloudRetry();
       notifyListeners();
     }
   }
 
-  Future<void> _pushBigScreenSnapshot(Map<String, dynamic> snapshot) async {
+  /// 大屏：只推自己改過的公開欄位（章數、國文分數、聯絡簿、簽到…），沒改的不會用舊資料蓋掉教師的修改
+  Future<void> _pushBigScreenSnapshot() async {
     try {
-      final authError = await AuthService().ensureFirebaseSession();
-      if (authError != null) throw Exception('大屏雲端登入失敗：$authError');
-      final normalizedId = _normalizeClassId(classId);
-      if (normalizedId != classId) {
-        classId = normalizedId;
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(_classIdKey, classId);
-      }
+      await _ensureCloudSession('大屏');
+      final raw = exportData();
+      final pubRaw = _localPublicRaw(raw);
+      final pubH = _publicHashesOf(pubRaw);
+      final pubBase = _pubBase;
+      final changed = <String>[
+        for (final k in pubH.keys)
+          // 測試時間由教師後台控制，大屏不上傳
+          if (k != 'testNow' &&
+              (pubBase == null ||
+                  (pubBase[k] ?? (k.startsWith(_attendancePrefix) ? _emptyListHash : null)) != pubH[k]))
+            k,
+      ];
+      final attendanceChanged = changed.any((k) => k.startsWith(_attendancePrefix));
+      final payload = _publicPayload(
+        pubRaw,
+        [for (final k in changed) if (!k.startsWith(_attendancePrefix)) k],
+        skipEmptyPins: true,
+      );
       await Future.wait([
-        cloud.pushPublicState(classId, snapshot),
-        cloud.pushPublicDiary(classId, snapshot),
-        cloud.pushAttendanceToday(classId, snapshot),
-      ]);
+        if (payload.isNotEmpty) cloud.pushPublicFields(classId, payload),
+        // 簽到另外合併進教師的完整紀錄
+        if (attendanceChanged) cloud.pushAttendanceToday(classId, raw),
+      ]).timeout(_cloudPushTimeout);
+      if (pubBase == null) {
+        _pubBase = Map<String, String>.from(pubH)..remove('testNow');
+      } else {
+        for (final k in changed) {
+          pubBase[k] = pubH[k]!;
+        }
+      }
+      if (changed.isNotEmpty) await _persistSyncBases();
       cloudSyncError = null;
       lastCloudSyncAt = DateTime.now();
       notifyListeners();
     } catch (error) {
       cloudSyncError = error.toString();
+      _scheduleCloudRetry();
       notifyListeners();
     }
+  }
+
+  /// 推送失敗（沒網路、逾時）：5 秒後再試一次，直到成功為止
+  static const _cloudPushTimeout = Duration(seconds: 15);
+  Timer? _cloudRetryTimer;
+
+  void _scheduleCloudRetry() {
+    _cloudRetryTimer?.cancel();
+    _cloudRetryTimer = Timer(const Duration(seconds: 5), () {
+      if (cloudSyncEnabled && classId.isNotEmpty) unawaited(_save());
+    });
+  }
+
+  /// 把要推的公開欄位組起來；章數放在 seatScores（只放有變的同學）
+  Map<String, dynamic> _publicPayload(Map<String, dynamic> pubRaw, List<String> keys, {required bool skipEmptyPins}) {
+    final payload = <String, dynamic>{};
+    final scores = <String, dynamic>{};
+    final allScores = pubRaw['seatScores'] as Map<String, dynamic>? ?? const {};
+    for (final k in keys) {
+      if (k.startsWith(_attendancePrefix)) {
+        payload['attendanceToday'] = pubRaw['attendanceToday'];
+        continue;
+      }
+      if (k.startsWith(_seatScorePrefix)) {
+        final number = k.substring(_seatScorePrefix.length);
+        if (allScores[number] != null) scores[number] = allScores[number];
+        continue;
+      }
+      if (skipEmptyPins &&
+          (k == 'bigScreenExitPinVerifier' || k == 'officerPinVerifier') &&
+          ((pubRaw[k] as String?) ?? '').isEmpty) {
+        continue;
+      }
+      payload[k] = pubRaw[k];
+    }
+    if (scores.isNotEmpty) payload['seatScores'] = scores;
+    return payload;
   }
 
   Future<void> setClassId(String value) async {
-    classId = _normalizeClassId(value);
+    final next = _normalizeClassId(value);
+    if (next != classId) _resetSyncBases();
+    classId = next;
     cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_classIdKey, classId);
@@ -641,10 +753,7 @@ class AppState extends ChangeNotifier {
     if (deviceRole == 'teacher' && cloudSyncEnabled && classId.isNotEmpty) {
       try {
         final remote = await cloud.fetchState(classId);
-        if (remote != null) {
-          _applyImportedData(remote, preserveTestNow: true);
-          await _save(syncCloud: false);
-        }
+        if (remote != null) await _applyPrivateForTeacher(remote);
       } catch (error) {
         cloudSyncError = error.toString();
       }
@@ -653,6 +762,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setDeviceRole(String value) async {
+    if (value != deviceRole) _resetSyncBases();
     deviceRole = value;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_deviceRoleKey, value);
@@ -668,7 +778,11 @@ class AppState extends ChangeNotifier {
     final authError = await AuthService().ensureFirebaseSession();
     if (authError != null) return '教師雲端登入失敗：$authError';
     try {
-      await cloud.pushState(classId, exportData());
+      final raw = exportData();
+      await cloud.pushState(classId, raw);
+      _privBase = _privateHashesOf(raw);
+      _pubBase = _publicHashesOf(_localPublicRaw(raw));
+      unawaited(_persistSyncBases());
       cloudSyncError = null;
       lastCloudSyncAt = DateTime.now();
       notifyListeners();
@@ -687,9 +801,8 @@ class AppState extends ChangeNotifier {
     if (authError != null) return '教師雲端登入失敗：$authError';
     final data = await cloud.fetchState(classId);
     if (data == null) return '雲端還沒有這個班級的資料';
-    _applyImportedData(data, preserveTestNow: true);
-    await _save(syncCloud: false);
-    notifyListeners();
+    _privBase = null; // 整份以雲端為準
+    await _applyPrivateForTeacher(data);
     return null;
   }
 
@@ -697,6 +810,7 @@ class AppState extends ChangeNotifier {
   Future<void> applyPublicCloudData(Map<String, dynamic> data) async {
     if (data['reminders'] is List ||
         data['seats'] is List ||
+        data['seatScores'] is Map ||
         data['diaryEntries'] is List ||
         data['scheduleEntries'] is List ||
         data['timePeriods'] is List ||
@@ -706,13 +820,17 @@ class AppState extends ChangeNotifier {
         data['chromeProfiles'] is List ||
         data['policyText'] is String ||
         data['rewards'] is List ||
+        data['autoNotices'] is List ||
         data['attendanceToday'] is List ||
         data['bigScreenExitPinVerifier'] is String ||
         data['officerPinVerifier'] is String ||
         data.containsKey('testNow')) {
       final publicData = <String, dynamic>{
         'reminders': data['reminders'] ?? reminders.map((e) => e.toJson()).toList(),
-        'seats': data['seats'] ?? seats.map((e) => e.toJson()).toList(),
+        'seats': _effectiveSeats(
+          data['seats'] is List ? data['seats'] : seats.map((e) => e.toJson()).toList(),
+          data['seatScores'],
+        ).map((e) => e.toJson()).toList(),
         'diaryEntries': data['diaryEntries'] ?? diaryEntries.map((e) => e.toJson()).toList(),
         'scheduleEntries': data['scheduleEntries'] ?? scheduleEntries.map((e) => e.toJson()).toList(),
         'timePeriods': data['timePeriods'] ?? timePeriods.map((e) => e.toJson()).toList(),
@@ -723,6 +841,7 @@ class AppState extends ChangeNotifier {
         'chromeProfiles': data['chromeProfiles'] ?? chromeProfiles.map((e) => e.toJson()).toList(),
         'policyText': data['policyText'] ?? policyText,
         'rewards': data['rewards'] ?? rewards.map((e) => e.toJson()).toList(),
+        'autoNotices': data['autoNotices'] ?? autoNotices.map((e) => e.toJson()).toList(),
         'attendanceRecords': data['attendanceToday'] ?? <dynamic>[],
         'studentRecords': <dynamic>[],
         'cleanlinessRecords': <dynamic>[],
@@ -735,6 +854,9 @@ class AppState extends ChangeNotifier {
         if (data['officerPinVerifier'] is String) 'officerPinVerifier': data['officerPinVerifier'],
       };
       _applyPublicData(publicData);
+      // 大屏：套用完雲端資料後，這份就是「上次同步的內容」，之後只推跟它不一樣的欄位
+      _pubBase = _publicHashesOf(_localPublicRaw(exportData()));
+      unawaited(_persistSyncBases());
       await _save(syncCloud: false);
     }
     notifyListeners();
@@ -781,6 +903,12 @@ class AppState extends ChangeNotifier {
       rewards = (data['rewards'] as List)
           .whereType<Map>()
           .map((e) => RewardItem.fromJson(Map<String, dynamic>.from(e)))
+          .toList();
+    }
+    if (data['autoNotices'] is List) {
+      autoNotices = (data['autoNotices'] as List)
+          .whereType<Map>()
+          .map((e) => AutoNotice.fromJson(Map<String, dynamic>.from(e)))
           .toList();
     }
     if (data['timePeriods'] is List) {
@@ -945,15 +1073,7 @@ class AppState extends ChangeNotifier {
   Future<void> adjustSeatScore(int index, int delta) async {
     if (index < 0 || index >= seats.length) return;
     seats[index].score += delta;
-    // 剛改完章數的 5 秒內不要被雲端的舊資料蓋回去（大屏和教師後台都一樣）
-    _ignorePublicCloudUntil = DateTime.now().add(const Duration(seconds: 5));
-    _seatMutationPending = true;
-    notifyListeners();
-    try {
-      await _save();
-    } finally {
-      _seatMutationPending = false;
-    }
+    await _save();
   }
 
   Future<void> adjustSeatScoreByStudent(SeatData student, int delta) async {
@@ -965,40 +1085,18 @@ class AppState extends ChangeNotifier {
     } else {
       seats[index].score += delta;
     }
-    // 剛改完章數的 5 秒內不要被雲端的舊資料蓋回去（大屏和教師後台都一樣）
-    _ignorePublicCloudUntil = DateTime.now().add(const Duration(seconds: 5));
-    _seatMutationPending = true;
-    notifyListeners();
-    try {
-      await _save();
-    } finally {
-      _seatMutationPending = false;
-    }
+    await _save();
   }
 
   Future<void> setDarkMode(bool value) async {
     darkMode = value;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_darkModeKey, value);
-    notifyListeners();
+    await _save();
   }
 
   Future<void> setTestNow(DateTime? value) async {
     testNow = value;
-    final prefs = await SharedPreferences.getInstance();
-    if (value == null) {
-      await prefs.remove(_testNowKey);
-    } else {
-      await prefs.setString(_testNowKey, value.toIso8601String());
-    }
-    if (cloudSyncEnabled && classId.isNotEmpty && deviceRole == 'teacher') {
-      try {
-        await cloud.pushState(classId, exportData());
-      } catch (error) {
-        cloudSyncError = error.toString();
-      }
-    }
-    notifyListeners();
+    // 只有教師後台的測試時間要推給大屏；大屏自己改的不上傳
+    await _save(syncCloud: deviceRole == 'teacher');
   }
 
   Future<void> addRow() async {
@@ -1068,14 +1166,7 @@ class AppState extends ChangeNotifier {
     first.slot = secondSlot;
     second.row = firstRow;
     second.slot = firstSlot;
-
-    _seatMutationPending = true;
-    notifyListeners();
-    try {
-      await _save();
-    } finally {
-      _seatMutationPending = false;
-    }
+    await _save();
   }
 
   Future<void> moveSeatTo(int index, {required int row, required int slot}) async {
@@ -1086,13 +1177,7 @@ class AppState extends ChangeNotifier {
 
     target.row = row;
     target.slot = slot;
-    _seatMutationPending = true;
-    notifyListeners();
-    try {
-      await _save();
-    } finally {
-      _seatMutationPending = false;
-    }
+    await _save();
   }
 
   Future<void> setDiary(List<String> value) async {
@@ -1197,17 +1282,17 @@ class AppState extends ChangeNotifier {
     if (seatIndex < 0 || seatIndex >= seats.length) return false;
     final seat = seats[seatIndex];
     if (seat.score < reward.cost) return false;
-    studentRecords.insert(
-        0,
-        StudentRecord(
-          id: DateTime.now().microsecondsSinceEpoch.toString(),
-          studentNumber: seat.number,
-          studentName: seat.name,
-          date: _dateKey(DateTime.now()),
-          time: _timeKey(DateTime.now()),
-          type: '兌換',
-          note: '${reward.name}（${reward.cost} 章）',
-        ));
+    final record = StudentRecord(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      studentNumber: seat.number,
+      studentName: seat.name,
+      date: _dateKey(DateTime.now()),
+      time: _timeKey(DateTime.now()),
+      type: '兌換',
+      note: '${reward.name}（${reward.cost} 章）',
+    );
+    studentRecords.insert(0, record);
+    _sendRecordToTeacher(record);
     await adjustSeatScore(seatIndex, -reward.cost);
     unawaited(postEvent('teacher', '兌換獎勵', '${seat.name} 用 ${reward.cost} 章兌換「${reward.name}」'));
     return true;
@@ -1269,6 +1354,68 @@ class AppState extends ChangeNotifier {
   /// 大屏現在要不要顯示通知
   bool get showTeacherNotice => teacherNotice != null && teacherNotice!.id != dismissedNoticeId;
 
+  // ── 自動大屏通知 ──
+
+  Future<void> saveAutoNotices(List<AutoNotice> value) async {
+    autoNotices = [for (final n in value) n.copy()];
+    await _save();
+    notifyListeners();
+  }
+
+  static int _hmToMinutes(String v) {
+    final p = v.split(':');
+    if (p.length < 2) return -1;
+    final h = int.tryParse(p[0].trim());
+    final m = int.tryParse(p[1].trim());
+    if (h == null || m == null) return -1;
+    return h * 60 + m;
+  }
+
+  /// 現在（大屏時間，測試時間也算）該跳出的自動通知；id 是「這一次出現」的 key，關掉後同一次不會再跳
+  TeacherNotice? get activeAutoNotice {
+    final now = reminderNow;
+    final minutes = now.hour * 60 + now.minute;
+    final dateKey = _dateKey(now);
+    for (final n in autoNotices) {
+      if (!n.enabled || n.notice.text.trim().isEmpty) continue;
+      if (n.weekdays.isNotEmpty && !n.weekdays.contains(now.weekday)) continue;
+      final ranges = <List<int>>[];
+      if (n.trigger == 'lesson') {
+        final keyword = n.subject.trim();
+        if (keyword.isEmpty) continue;
+        for (final e in scheduleEntries.where((e) => e.weekday == now.weekday - 1)) {
+          if (!e.subject.contains(keyword)) continue;
+          final start = _hmToMinutes(e.startTime);
+          final end = _hmToMinutes(e.endTime);
+          if (start < 0 || end <= start) continue;
+          ranges.add([start, n.duration > 0 ? min(start + n.duration, end) : end]);
+        }
+      } else {
+        final start = _hmToMinutes(n.time);
+        if (start < 0) continue;
+        ranges.add([start, n.duration > 0 ? start + n.duration : 24 * 60]);
+      }
+      for (final r in ranges) {
+        if (minutes < r[0] || minutes >= r[1]) continue;
+        final key = 'auto_${n.id}_${dateKey}_${r[0]}';
+        if (dismissedAutoNotices.contains(key)) continue;
+        return n.notice.copy()..id = key;
+      }
+    }
+    return null;
+  }
+
+  /// 這台大屏關掉這一次的自動通知（只影響本機）
+  Future<void> dismissAutoNotice(String key) async {
+    if (!dismissedAutoNotices.contains(key)) dismissedAutoNotices.add(key);
+    if (dismissedAutoNotices.length > 100) {
+      dismissedAutoNotices = dismissedAutoNotices.sublist(dismissedAutoNotices.length - 100);
+    }
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_dismissedAutoNoticesKey, dismissedAutoNotices);
+  }
+
   Future<void> saveTimePeriods(List<TimePeriod> value) async {
     timePeriods = [...value]..sort((a, b) => a.startMinutes.compareTo(b.startMinutes));
     await _save();
@@ -1294,6 +1441,25 @@ class AppState extends ChangeNotifier {
     return false;
   }
 
+  /// 現在（大屏時間，測試時間也算）正在上的課；下課、午休回傳 null
+  ScheduleEntry? get currentLesson {
+    final now = reminderNow;
+    final m = now.hour * 60 + now.minute;
+    for (final e in scheduleEntries.where((e) => e.weekday == now.weekday - 1)) {
+      final s = _hmToMinutes(e.startTime), en = _hmToMinutes(e.endTime);
+      if (s >= 0 && en > s && m >= s && m < en) return e;
+    }
+    return null;
+  }
+
+  /// 上課中不顯示蓋章政策相關的東西（政策、管理者專用按鈕、章數）；班導的家政、班會課除外
+  bool get hideStampPolicyNow {
+    final lesson = currentLesson;
+    if (lesson == null) return false;
+    final s = lesson.subject;
+    return !(s.contains('家政') || s.contains('班會'));
+  }
+
   /// 小組分數 = 這組所有同學加減分的總和（每位同學的 chineseScore 只是記錄這組被加減了幾分）
   int chineseGroupScore(int group) {
     if (group <= 0) return 0;
@@ -1308,7 +1474,6 @@ class AppState extends ChangeNotifier {
   Future<void> adjustChineseScore(int index, int delta) async {
     if (index < 0 || index >= seats.length) return;
     seats[index].chineseScore += delta;
-    _ignorePublicCloudUntil = DateTime.now().add(const Duration(seconds: 5));
     await _save();
   }
 
@@ -1322,7 +1487,6 @@ class AppState extends ChangeNotifier {
     for (final s in seats) {
       s.chineseScore = 0;
     }
-    _ignorePublicCloudUntil = DateTime.now().add(const Duration(seconds: 5));
     await _save();
   }
 
@@ -1373,9 +1537,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> setLateThreshold(String value) async {
     lateThreshold = value;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_lateThresholdKey, value);
-    notifyListeners();
+    await _save();
   }
 
   static const int attendanceCutoffMinutes = 8 * 60;
@@ -1423,17 +1585,17 @@ class AppState extends ChangeNotifier {
     DateTime? at,
   }) async {
     final value = at ?? DateTime.now();
-    studentRecords.insert(
-        0,
-        StudentRecord(
-          id: DateTime.now().microsecondsSinceEpoch.toString(),
-          studentNumber: student.number,
-          studentName: student.name,
-          date: _dateKey(value),
-          time: _timeKey(value),
-          type: type,
-          note: note,
-        ));
+    final record = StudentRecord(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      studentNumber: student.number,
+      studentName: student.name,
+      date: _dateKey(value),
+      time: _timeKey(value),
+      type: type,
+      note: note,
+    );
+    studentRecords.insert(0, record);
+    _sendRecordToTeacher(record);
     final lowered = type.trim();
     final isPenalty =
         lowered.contains('秩序') || lowered.contains('晚進') || lowered.contains('缺交') || lowered.contains('被記');
@@ -1548,6 +1710,403 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ── 欄位層級同步 ──
+  // 每台裝置記住「上次和雲端同步時」每個欄位的指紋（hash，存在本機）。
+  // 推資料時只推指紋不一樣的欄位（＝這台真的改過的）；收到雲端資料時只套用雲端真的變過的欄位。
+
+  static const _syncBaseKey = 'cloudSyncBase.v1';
+  static const _seatScorePrefix = 'seatScores/';
+  /// 今日簽到的指紋加上日期，換日後不會拿昨天的來比
+  static const _attendancePrefix = 'attendanceToday@';
+  static final String _emptyListHash = _hashOf(const <Object?>[]);
+
+  static String _attendanceKeyNow() {
+    final d = DateTime.now();
+    return '$_attendancePrefix${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+  }
+
+  /// 大屏看得到的公開欄位（seats、seatScores、attendanceToday 另外處理）
+  static const _publicFields = <String>[
+    'reminders',
+    'diaryEntries',
+    'scheduleEntries',
+    'timePeriods',
+    'teacherNotice',
+    'punishments',
+    'materialFolders',
+    'materialOpenDelay',
+    'chromeProfiles',
+    'policyText',
+    'rewards',
+    'autoNotices',
+    'lateThreshold',
+    'testNow',
+    'bigScreenExitPinVerifier',
+    'officerPinVerifier',
+  ];
+
+  /// 教師私有的完整資料欄位
+  static const _privateFields = <String>[
+    'reminders',
+    'seats',
+    'diaryEntries',
+    'scheduleEntries',
+    'timePeriods',
+    'teacherNotice',
+    'punishments',
+    'materialFolders',
+    'materialOpenDelay',
+    'chromeProfiles',
+    'policyText',
+    'rewards',
+    'autoNotices',
+    'darkMode',
+    'attendanceRecords',
+    'studentRecords',
+    'cleanlinessRecords',
+    'classPhotos',
+    'weeklySelections',
+    'lateThreshold',
+    'bigScreenExitPinVerifier',
+    'officerPinVerifier',
+  ];
+
+  /// 上次同步的公開資料指紋（null = 還沒同步過）
+  Map<String, String>? _pubBase;
+
+  /// 上次同步的教師私有資料指紋（只有教師後台用）
+  Map<String, String>? _privBase;
+
+  void _loadSyncBases(SharedPreferences prefs) {
+    _pubBase = null;
+    _privBase = null;
+    final raw = prefs.getString(_syncBaseKey);
+    if (raw == null) return;
+    try {
+      final data = jsonDecode(raw);
+      if (data is! Map) return;
+      if (data['classId'] != classId || data['role'] != deviceRole) return;
+      Map<String, String>? read(Object? v) =>
+          v is Map ? v.map((key, value) => MapEntry('$key', '$value')) : null;
+      _pubBase = read(data['pub']);
+      _privBase = read(data['priv']);
+    } catch (_) {}
+  }
+
+  Future<void> _persistSyncBases() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _syncBaseKey,
+      jsonEncode({'classId': classId, 'role': deviceRole, 'pub': _pubBase, 'priv': _privBase}),
+    );
+  }
+
+  void _resetSyncBases() {
+    _pubBase = null;
+    _privBase = null;
+    _skippedPublicData = null;
+    _skippedTeacherData = null;
+    unawaited(SharedPreferences.getInstance().then((prefs) => prefs.remove(_syncBaseKey)));
+  }
+
+  static Object? _canonical(Object? v) {
+    if (v is Map) {
+      final sorted = SplayTreeMap<String, Object?>();
+      v.forEach((key, value) => sorted['$key'] = _canonical(value));
+      return sorted;
+    }
+    if (v is List) return v.map(_canonical).toList();
+    if (v is num || v is String || v is bool || v == null) return v;
+    return v.toString();
+  }
+
+  static String _hashOf(Object? v) => sha1.convert(utf8.encode(jsonEncode(_canonical(v)))).toString();
+
+  /// 把欄位整理成固定格式（先轉成資料模型再轉回 JSON），這樣本機和雲端的同一份資料指紋一定一樣
+  static Object? _normField(String f, Object? v) {
+    List<Map<String, dynamic>> ml(Map<String, dynamic> Function(Map<String, dynamic>) conv) => v is List
+        ? v.whereType<Map>().map((e) => conv(Map<String, dynamic>.from(e))).toList()
+        : <Map<String, dynamic>>[];
+    switch (f) {
+      case 'reminders':
+        return ml((m) => ReminderData.fromJson(m).toJson());
+      case 'seats':
+        return ml((m) => SeatData.fromJson(m).toJson());
+      case 'diaryEntries':
+        return ml((m) => DiaryEntry.fromJson(m).toJson());
+      case 'scheduleEntries':
+        return ml((m) => ScheduleEntry.fromJson(m).toJson());
+      case 'timePeriods':
+        return ml((m) => TimePeriod.fromJson(m).toJson());
+      case 'teacherNotice':
+        return TeacherNotice.tryParse(v)?.toJson();
+      case 'punishments':
+        return v is List ? v.map((e) => e.toString()).toList() : <String>[];
+      case 'materialFolders':
+        return ml((m) => MaterialFolder.fromJson(m).toJson());
+      case 'materialOpenDelay':
+        return v is num ? v.toInt() : null;
+      case 'chromeProfiles':
+        return ml((m) => ChromeProfile.fromJson(m).toJson());
+      case 'rewards':
+        return ml((m) => RewardItem.fromJson(m).toJson());
+      case 'autoNotices':
+        return ml((m) => AutoNotice.fromJson(m).toJson());
+      case 'policyText':
+      case 'lateThreshold':
+      case 'bigScreenExitPinVerifier':
+      case 'officerPinVerifier':
+        return v is String ? v : '';
+      case 'darkMode':
+        return v is bool ? v : null;
+      case 'testNow':
+        return v is String ? DateTime.tryParse(v)?.toIso8601String() : null;
+      case 'attendanceRecords':
+        return ml((m) => AttendanceRecord.fromJson(m).toJson());
+      case 'studentRecords':
+        return ml((m) => StudentRecord.fromJson(m).toJson());
+      case 'cleanlinessRecords':
+        return ml((m) => CleanlinessRecord.fromJson(m).toJson());
+      case 'classPhotos':
+        return ml((m) => ClassPhoto.fromJson(m).toJson());
+      case 'weeklySelections':
+        return ml((m) => WeeklySelection.fromJson(m).toJson());
+      default:
+        return v;
+    }
+  }
+
+  /// 座位：seats 陣列，再用 seatScores 的章數／國文分數蓋上去（seatScores 才是最新的分數）
+  static List<SeatData> _effectiveSeats(Object? seatsRaw, Object? scoresRaw) {
+    final list = seatsRaw is List
+        ? seatsRaw.whereType<Map>().map((e) => SeatData.fromJson(Map<String, dynamic>.from(e))).toList()
+        : <SeatData>[];
+    if (scoresRaw is Map) {
+      for (final seat in list) {
+        final entry = scoresRaw[seat.number];
+        if (entry is! Map) continue;
+        final score = entry['score'];
+        final chinese = entry['chineseScore'];
+        if (score is num) seat.score = score.toInt();
+        if (chinese is num) seat.chineseScore = chinese.toInt();
+      }
+    }
+    return list;
+  }
+
+  static Map<String, dynamic> _seatLayoutJson(SeatData seat) => seat.toJson()
+    ..remove('score')
+    ..remove('chineseScore');
+
+  /// 本機資料轉成「雲端公開資料」的樣子（多了 seatScores 和今日簽到）
+  Map<String, dynamic> _localPublicRaw(Map<String, dynamic> raw) => {
+        ...raw,
+        'seatScores': CloudSyncService.seatScoresOf(raw['seats']),
+        'attendanceToday': CloudSyncService.publicAttendanceToday(raw['attendanceRecords']),
+      };
+
+  static Map<String, String> _publicHashesOf(Map<String, dynamic> raw) {
+    final h = <String, String>{
+      for (final f in _publicFields) f: _hashOf(_normField(f, raw[f])),
+    };
+    final seatList = _effectiveSeats(raw['seats'], raw['seatScores']);
+    h['seats'] = _hashOf([for (final s in seatList) _seatLayoutJson(s)]);
+    for (final s in seatList) {
+      final n = s.number.trim();
+      if (n.isEmpty || n != s.number) continue;
+      h['$_seatScorePrefix$n'] = _hashOf({'score': s.score, 'chineseScore': s.chineseScore});
+    }
+    h[_attendanceKeyNow()] = _hashOf(CloudSyncService.publicAttendanceToday(raw['attendanceToday'] ?? const []));
+    return h;
+  }
+
+  static Map<String, String> _privateHashesOf(Map<String, dynamic> raw) {
+    final h = <String, String>{
+      for (final f in _privateFields) f: _hashOf(_normField(f, raw[f])),
+    };
+    final seatList = _effectiveSeats(raw['seats'], null);
+    h['seatLayout'] = _hashOf([for (final s in seatList) _seatLayoutJson(s)]);
+    for (final s in seatList) {
+      final n = s.number.trim();
+      if (n.isEmpty || n != s.number) continue;
+      h['$_seatScorePrefix$n'] = _hashOf({'score': s.score, 'chineseScore': s.chineseScore});
+    }
+    return h;
+  }
+
+  /// 套用單一欄位（教師後台收到雲端資料時用）。雲端沒有這個欄位（null）就不動本機。
+  void _applyField(String f, Object? v, {bool keepLocalScores = false}) {
+    if (v == null && f != 'teacherNotice' && f != 'testNow') return;
+    List<T> list<T>(T Function(Map<String, dynamic>) from) =>
+        v is List ? v.whereType<Map>().map((e) => from(Map<String, dynamic>.from(e))).toList() : <T>[];
+    switch (f) {
+      case 'reminders':
+        reminders = list(ReminderData.fromJson);
+      case 'seats':
+        final next = list(SeatData.fromJson);
+        if (keepLocalScores) {
+          final old = {for (final s in seats) s.number: s};
+          for (final s in next) {
+            final o = old[s.number];
+            if (o == null) continue;
+            s.score = o.score;
+            s.chineseScore = o.chineseScore;
+          }
+        }
+        seats = next;
+      case 'diaryEntries':
+        diaryEntries = list(DiaryEntry.fromJson);
+      case 'scheduleEntries':
+        scheduleEntries = list(ScheduleEntry.fromJson);
+      case 'timePeriods':
+        timePeriods = list(TimePeriod.fromJson);
+      case 'teacherNotice':
+        teacherNotice = TeacherNotice.tryParse(v);
+      case 'punishments':
+        if (v is List) punishments = v.map((e) => e.toString()).toList();
+      case 'materialFolders':
+        if (v is List) materialFolders = list(MaterialFolder.fromJson);
+      case 'materialOpenDelay':
+        if (v is num) materialOpenDelay = v.toInt();
+      case 'chromeProfiles':
+        if (v is List) chromeProfiles = list(ChromeProfile.fromJson);
+      case 'policyText':
+        if (v is String) policyText = v;
+      case 'rewards':
+        rewards = list(RewardItem.fromJson);
+      case 'autoNotices':
+        if (v is List) autoNotices = list(AutoNotice.fromJson);
+      case 'darkMode':
+        if (v is bool) darkMode = v;
+      case 'testNow':
+        testNow = v is String ? DateTime.tryParse(v) : null;
+      case 'attendanceRecords':
+        attendanceRecords = list(AttendanceRecord.fromJson);
+      case 'studentRecords':
+        studentRecords = list(StudentRecord.fromJson);
+      case 'cleanlinessRecords':
+        cleanlinessRecords = list(CleanlinessRecord.fromJson);
+      case 'classPhotos':
+        classPhotos = list(ClassPhoto.fromJson);
+      case 'weeklySelections':
+        weeklySelections = list(WeeklySelection.fromJson);
+      case 'lateThreshold':
+        if (v is String && v.isNotEmpty) lateThreshold = v;
+      case 'bigScreenExitPinVerifier':
+        if (v is String) bigScreenExitPinVerifier = v;
+      case 'officerPinVerifier':
+        if (v is String) officerPinVerifier = v;
+    }
+  }
+
+  /// 教師後台收到公開資料（大屏改的章數、國文分數、聯絡簿…）：只套用雲端真的變過的欄位，再存進教師私有資料
+  Future<void> _applyPublicForTeacher(Map<String, dynamic> data) async {
+    final rH = _publicHashesOf(data);
+    final base = _pubBase;
+    final effective = _effectiveSeats(
+      data['seats'] is List ? data['seats'] : seats.map((e) => e.toJson()).toList(),
+      data['seatScores'],
+    );
+    final byNumber = {for (final s in effective) s.number: s};
+    var changed = false;
+    for (final k in rH.keys) {
+      if (base != null && base[k] == rH[k]) continue;
+      if (k.startsWith(_attendancePrefix)) continue; // 簽到走教師私有資料（大屏會合併進去）
+      if (k.startsWith(_seatScorePrefix)) {
+        final src = byNumber[k.substring(_seatScorePrefix.length)];
+        if (src == null) continue;
+        for (final s in seats.where((s) => s.number == src.number)) {
+          if (s.score != src.score || s.chineseScore != src.chineseScore) {
+            s.score = src.score;
+            s.chineseScore = src.chineseScore;
+            changed = true;
+          }
+        }
+        continue;
+      }
+      if (base == null) {
+        // 第一次同步：其他欄位以教師資料為準，只把大屏加的聯絡簿補進來
+        if (k == 'diaryEntries' && data['diaryEntries'] is List) {
+          final remote = (data['diaryEntries'] as List)
+              .whereType<Map>()
+              .map((e) => DiaryEntry.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+          String key(DiaryEntry e) => '${e.date}|${e.tag}|${e.content}';
+          final have = diaryEntries.map(key).toSet();
+          final extra = remote.where((e) => !have.contains(key(e))).toList();
+          if (extra.isNotEmpty) {
+            diaryEntries = [...diaryEntries, ...extra];
+            changed = true;
+          }
+        }
+        continue;
+      }
+      if (k == 'seats') {
+        if (data['seats'] is List) {
+          seats = effective;
+          changed = true;
+        }
+        continue;
+      }
+      if (data[k] == null && k != 'teacherNotice' && k != 'testNow') continue;
+      _applyField(k, data[k]);
+      changed = true;
+    }
+    _pubBase = rH;
+    await _persistSyncBases();
+    if (changed) {
+      await _save();
+    } else {
+      notifyListeners();
+    }
+  }
+
+  /// 教師後台收到私有資料（另一台教師裝置改的）：只套用雲端真的變過的欄位
+  Future<void> _applyPrivateForTeacher(Map<String, dynamic> data) async {
+    final rH = _privateHashesOf(data);
+    final base = _privBase;
+    // 章數以公開資料（大屏）為準；已經同步過公開資料時，私有資料裡的章數不要蓋掉本機
+    final keepScores = _pubBase != null;
+    var changed = false;
+    if (base == null) {
+      final scores = {for (final s in seats) s.number: [s.score, s.chineseScore]};
+      _applyImportedData(data, preserveTestNow: true);
+      if (keepScores) {
+        for (final s in seats) {
+          final old = scores[s.number];
+          if (old == null) continue;
+          s.score = old[0];
+          s.chineseScore = old[1];
+        }
+      }
+      changed = true;
+    } else {
+      for (final f in _privateFields) {
+        if (base[f] == rH[f]) continue;
+        _applyField(f, data[f], keepLocalScores: keepScores && f == 'seats');
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _privBase = rH;
+    await _persistSyncBases();
+    // 存到本機；如果公開資料還沒跟上（例如另一台教師裝置改的），會順便推上去
+    await _save();
+  }
+
+  /// 大屏新增的登記／蓋章／兌換紀錄送到教師後台（大屏本身不保存完整紀錄）
+  void _sendRecordToTeacher(StudentRecord record) {
+    if (deviceRole != 'bigscreen' || !cloudSyncEnabled || classId.trim().isEmpty) return;
+    unawaited(() async {
+      try {
+        await cloud.pushRegistration(classId, record.toJson());
+      } catch (error) {
+        cloudSyncError = error.toString();
+        notifyListeners();
+      }
+    }());
+  }
+
   Map<String, dynamic> exportData() => {
         'version': 1,
         'reminders': reminders.map((e) => e.toJson()).toList(),
@@ -1562,6 +2121,7 @@ class AppState extends ChangeNotifier {
         'chromeProfiles': chromeProfiles.map((e) => e.toJson()).toList(),
         'policyText': policyText,
         'rewards': rewards.map((e) => e.toJson()).toList(),
+        'autoNotices': autoNotices.map((e) => e.toJson()).toList(),
         'darkMode': darkMode,
         'testNow': testNow?.toIso8601String(),
         'attendanceRecords': attendanceRecords.map((e) => e.toJson()).toList(),
@@ -1662,6 +2222,12 @@ class AppState extends ChangeNotifier {
         .whereType<Map>()
         .map((e) => RewardItem.fromJson(Map<String, dynamic>.from(e)))
         .toList();
+    if (data['autoNotices'] is List) {
+      autoNotices = (data['autoNotices'] as List)
+          .whereType<Map>()
+          .map((e) => AutoNotice.fromJson(Map<String, dynamic>.from(e)))
+          .toList();
+    }
     lateThreshold = data['lateThreshold'] as String? ?? '07:30';
     classPhotos = ((data['classPhotos'] as List?) ?? [])
         .whereType<Map>()

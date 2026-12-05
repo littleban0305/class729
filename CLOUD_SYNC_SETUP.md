@@ -1,6 +1,6 @@
-# 729 雲端同步設定
+# 雲端同步設定（公開版 v1.0）
 
-## 1. 安裝 / 登入 Firebase CLI
+## 1. 安裝／登入 Firebase CLI
 
 在專案根目錄執行：
 
@@ -10,58 +10,53 @@ firebase login
 
 本專案已附 `.firebaserc`，預設專案為 `class-729-app`。
 
-## 2. 部署 Firestore Security Rules
+## 2. 權限設計（firestore.rules）
+
+| 路徑 | 內容 | 誰能讀寫 |
+|---|---|---|
+| `plans/{班級代碼}` | `plan`（`pro` 或 `vip`）、`expiresAt`（timestamp 到期日） | 該班成員只能讀；只有 Firebase Console 能改 |
+| `classSecrets/{班級代碼}` | `joinKey`（加入碼，字串） | App 完全讀寫不到，只給規則比對 |
+| `classes/{班級代碼}/members/{uid}` | 已加入的裝置 | 加入碼正確、方案有效才建立得了；只能讀自己那份 |
+| `classes/{班級代碼}/**` | 班級所有資料 | 必須是成員，而且方案是 Pro／VIP、還沒到期 |
+| 其他路徑（含 `licenses`） | — | 全部拒絕 |
+
+- 試用 14 天：`plan` 寫 `pro`，`expiresAt` 設成 14 天後。
+- 續約：直接把 `expiresAt` 改晚。到期後該班所有裝置都讀寫不了雲端。
+- Firebase Console 不受規則限制，所以方案和加入碼都在 Console 手動設定。
+
+## 3. 開一個新班級（在 Firebase Console → Firestore）
+
+1. 新增文件 `plans/{班級代碼}`：
+   - `plan`（string）：`pro` 或 `vip`
+   - `expiresAt`（timestamp）：到期日
+2. 新增文件 `classSecrets/{班級代碼}`：
+   - `joinKey`（string）：隨機長代碼（建議 12 碼以上英數混合，不要用 PIN）
+3. 把「班級代碼」和「加入碼」交給老師。
+
+## 4. 裝置加入班級
+
+每台裝置第一次輸入班級代碼時，同時輸入加入碼：
+
+- 電腦版：教師後台「雲端與裝置」，或大屏的「大屏裝置設定」
+- 網頁版：班級代碼頁
+
+已經加入過的裝置，之後加入碼可以不填。重灌 App 或換瀏覽器會變成新的裝置，要再輸入一次。
+
+## 5. 部署規則（順序很重要）
+
+1. 先在 Console 建好 `plans/{班級代碼}` 和 `classSecrets/{班級代碼}`。
+2. 發布新版 App（release.bat）。
+3. 每台裝置（教師後台、大屏、網頁）都輸入一次加入碼。
+4. 最後才部署規則：
 
 ```powershell
 firebase deploy --only firestore:rules
 ```
 
-目前規則的設計：
+如果先部署規則，還沒加入的裝置會馬上讀寫不到雲端。
 
-- `classes/{classId}`：大屏可讀。
-- 教師登入後可以建立／更新公開班級資料。
-- 未登入的大屏只能更新 `attendanceToday` 與 `updatedAt`，不能改提醒、座位、課表等其他資料。
-- `classes/{classId}/private/state`：完整教師資料，只允許 Firebase Authentication 登入者讀寫。
-- 禁止刪除整個班級公開文件。
+## 6. 注意
 
-## 3. Firebase Authentication
-
-Firebase Console 需要確認 Authentication 已啟用 Email/Password provider，因為教師端目前使用 Email + 密碼登入。
-
-## 4. Firestore
-
-Firestore 需要已建立 Default database。若原本是 production mode 也沒有問題，部署本專案的 `firestore.rules` 後即可套用新的權限。
-
-## 5. 測試順序
-
-### 教師端
-
-1. 登入教師帳號。
-2. 在「雲端與裝置」輸入班級代碼，例如 `729`。
-3. 按「儲存代碼」。
-4. 先按「立即上傳到雲端」。
-5. 確認 Firestore 出現：
-   - `classes/729`
-   - `classes/729/private/state`
-
-### 大屏端
-
-1. 啟動另一台裝置／另一份 App。
-2. 選擇「大屏 / 簽到裝置」。
-3. 輸入同一個班級代碼。
-4. 等待大屏載入教師端的提醒、座位、聯絡簿、課表。
-5. 學生按自己的名字簽到。
-6. 教師端變更提醒或公開資料時，大屏應透過 Firestore listener 自動更新。
-
-### 注意
-
-班級代碼不是安全驗證碼。知道班級代碼的人可以讀取公開班級資料；因此不要把秩序、缺交作業、整潔評分、照片或完整簽到時間放進公開文件。這些資料目前放在 `private/state`。
-
-## 6. 本機分析
-
-```powershell
-flutter pub get
-flutter analyze
-```
-
-如果要做真正的 Firestore rules 測試，可以另外使用 Firebase Local Emulator Suite；正式部署前建議先在 emulator 驗證讀寫權限。
+- 規則每次會多查方案和成員文件，讀取次數會多一點（10 班以內仍約 0 元）。
+- 教師和大屏目前都是匿名登入，權限一樣；等帳號系統做好再分開。
+- 加入碼外流的話：在 Console 換掉 `joinKey`（已加入的裝置不受影響，要移除得在 Console 刪掉 `members` 裡的文件）。

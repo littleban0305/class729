@@ -6070,8 +6070,10 @@ class _AppInfoSettingsPage extends StatefulWidget {
 
 class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
   final _classIdController = TextEditingController();
+  final _joinKeyController = TextEditingController();
   final _bigScreenPinController = TextEditingController();
   String _version = '讀取中...';
+  bool _joining = false;
 
   @override
   void initState() {
@@ -6083,6 +6085,7 @@ class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
   @override
   void dispose() {
     _classIdController.dispose();
+    _joinKeyController.dispose();
     _bigScreenPinController.dispose();
     _officerPinController.dispose();
     super.dispose();
@@ -6095,12 +6098,18 @@ class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
   }
 
   Future<void> _saveClassId() async {
-    await widget.state.setClassId(_classIdController.text.trim());
-    await widget.state.setDeviceRole(widget.state.deviceRole);
-    widget.state.cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
+    if (_joining) return;
+    setState(() => _joining = true);
+    // 公開版 v1.0：先用加入碼加入班級，成功才存班級代碼
+    final error = await joinThenSetClassId(widget.state, _classIdController.text, _joinKeyController.text);
+    if (error == null) {
+      await widget.state.setDeviceRole(widget.state.deviceRole);
+      widget.state.cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
+    }
     if (!mounted) return;
+    setState(() => _joining = false);
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('班級代碼已儲存')),
+      SnackBar(content: Text(error ?? '班級代碼已儲存')),
     );
   }
 
@@ -6214,13 +6223,21 @@ class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
                     border: OutlineInputBorder(),
                   ),
                 ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _joinKeyController,
+                  decoration: const InputDecoration(
+                    labelText: '加入碼（這台第一次加入時才需要）',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
                 const SizedBox(height: 14),
                 Align(
                   alignment: Alignment.centerRight,
                   child: FilledButton.icon(
-                    onPressed: _saveClassId,
+                    onPressed: _joining ? null : _saveClassId,
                     icon: const Icon(Icons.save_outlined),
-                    label: const Text('儲存班級代碼'),
+                    label: Text(_joining ? '連線中…' : '儲存班級代碼'),
                   ),
                 ),
               ],
@@ -7735,77 +7752,6 @@ class BigScreenPageFrame extends StatelessWidget {
   }
 }
 
-/// 選擇蓋章／扣章的理由（必填），可加證人。回傳寫進紀錄的文字。
-Future<String?> _askStampReason(BuildContext context, bool add) async {
-  final presets =
-      add ? const ['準時完成作業', '確實完成幹部職責', '打掃確實', '幫助同學', '小老師認證'] : const ['秩序不佳', '未交作業', '打掃不確實', '擅自使用大屏', '上課講話'];
-  String? reason;
-  final custom = TextEditingController();
-  final witness = TextEditingController();
-  final result = await showDialog<String>(
-    context: context,
-    builder: (dialogContext) => StatefulBuilder(
-      builder: (context, setState) {
-        final text = custom.text.trim().isNotEmpty ? custom.text.trim() : reason;
-        return AlertDialog(
-          title: Text(add ? '蓋章理由' : '扣章理由'),
-          content: SizedBox(
-            width: 420,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final p in presets)
-                      ChoiceChip(
-                        label: Text(p),
-                        selected: reason == p && custom.text.trim().isEmpty,
-                        showCheckmark: false,
-                        onSelected: (_) => setState(() {
-                          reason = p;
-                          custom.clear();
-                        }),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: custom,
-                  onChanged: (_) => setState(() {}),
-                  decoration: const InputDecoration(labelText: '其他理由（自己輸入）'),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: witness,
-                  decoration: const InputDecoration(labelText: '證人（額外加扣章時填）'),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
-            FilledButton(
-              onPressed: text == null || text.isEmpty
-                  ? null
-                  : () {
-                      final w = witness.text.trim();
-                      Navigator.pop(dialogContext, w.isEmpty ? text : '$text（證人：$w）');
-                    },
-              child: Text(add ? '確定蓋章' : '確定扣章'),
-            ),
-          ],
-        );
-      },
-    ),
-  );
-  custom.dispose();
-  witness.dispose();
-  return result;
-}
-
 /// 教師後台：時間管理。
 /// 上課時段直接讀課表（唯讀）；這裡只管「特殊顯示」：早自習、午休、打掃、放學等非上課時段。
 /// 課與課之間沒被特殊顯示蓋到的空檔，大屏會自動顯示「下課」。
@@ -7989,7 +7935,8 @@ class _TimeManagementPageState extends State<TimeManagementPage> {
                 SizedBox(
                   width: isMobile ? 130 : 190,
                   child: DropdownButtonFormField<String>(
-                    value: TimePeriod.actions.containsKey(rows[i].action) ? rows[i].action : 'minimize',
+                    key: ValueKey('${i}_${rows[i].action}'),
+                    initialValue: TimePeriod.actions.containsKey(rows[i].action) ? rows[i].action : 'minimize',
                     isDense: true,
                     isExpanded: true,
                     decoration: const InputDecoration(isDense: true, labelText: '黃色按鈕'),
@@ -8062,9 +8009,6 @@ class StampPage extends StatefulWidget {
 class _StampPageState extends State<StampPage> {
   final Set<int> selected = {};
   bool busy = false;
-
-  String _key(DateTime d) =>
-      '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
   Future<void> _apply(int delta) async {
     if (selected.isEmpty || busy) return;
@@ -8338,7 +8282,7 @@ class _DiaryBookState extends State<_DiaryBook> with TickerProviderStateMixin {
   Future<void> _reorder(DateTime d, int oldIndex, int newIndex) async {
     final day = _entries(d);
     if (oldIndex < 0 || oldIndex >= day.length) return;
-    if (newIndex > oldIndex) newIndex--;
+    // onReorderItem 已經幫忙調整過 newIndex，不用再 -1
     newIndex = newIndex.clamp(0, day.length - 1);
     if (newIndex == oldIndex) return;
     final moved = day.removeAt(oldIndex);
@@ -8423,7 +8367,7 @@ class _DiaryBookState extends State<_DiaryBook> with TickerProviderStateMixin {
                         ? ReorderableListView(
                             padding: EdgeInsets.zero,
                             buildDefaultDragHandles: false,
-                            onReorder: (o, n) => _reorder(d, o, n),
+                            onReorderItem: (o, n) => _reorder(d, o, n),
                             proxyDecorator: (child, index, animation) => Material(
                               color: _paper.withValues(alpha: 0.92),
                               elevation: 6,
@@ -8652,8 +8596,8 @@ class _RuledLinesPainter extends CustomPainter {
   final Color color;
   final double top;
   final double spacing;
-  final double margin;
-  const _RuledLinesPainter(this.color, {this.top = 72, this.spacing = 40, this.margin = 0});
+  final double margin = 0;
+  const _RuledLinesPainter(this.color, {this.top = 72, this.spacing = 40});
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -8872,7 +8816,7 @@ class _BigScreenTimetableState extends State<BigScreenTimetable> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(shortName.isEmpty ? '—' : shortName,
-                  maxLines: 1, style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: AppTokens.ink)),
+                  maxLines: 1, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: AppTokens.ink)),
               if (isNow) ...[
                 const SizedBox(height: 6),
                 SizedBox(
@@ -8880,7 +8824,7 @@ class _BigScreenTimetableState extends State<BigScreenTimetable> {
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(4),
                     child: LinearProgressIndicator(
-                      value: ((nowMin - t!.$1) / (t!.$2 - t!.$1)).clamp(0.0, 1.0),
+                      value: ((nowMin - t.$1) / (t.$2 - t.$1)).clamp(0.0, 1.0),
                       minHeight: 6,
                       color: AppTokens.ink,
                       backgroundColor: const Color(0x33272343),
@@ -8888,7 +8832,7 @@ class _BigScreenTimetableState extends State<BigScreenTimetable> {
                   ),
                 ),
                 const SizedBox(height: 4),
-                Text('還有 ${t!.$2 - nowMin} 分鐘下課', style: const TextStyle(fontSize: 13, color: AppTokens.ink)),
+                Text('還有 ${t.$2 - nowMin} 分鐘下課', style: const TextStyle(fontSize: 13, color: AppTokens.ink)),
               ],
             ],
           ),
@@ -11845,13 +11789,6 @@ class _LessonRatingWatcherState extends State<LessonRatingWatcher> with WindowLi
     } catch (_) {
       if (!on && mounted) setState(() => _compact = false);
     }
-  }
-
-  Future<void> _close() async {
-    final d = _due;
-    if (d != null) _handled.add(d.key);
-    await _bringToFront(false);
-    if (mounted) setState(() => _due = null);
   }
 
   Future<void> _submit() async {

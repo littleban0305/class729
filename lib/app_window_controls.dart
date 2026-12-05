@@ -49,14 +49,12 @@ class _AppWindowControlsState extends State<AppWindowControls> {
 class _CaptionButton extends StatefulWidget {
   final String tooltip;
   final String icon;
-  final double iconSize;
   final VoidCallback onTap;
   final bool danger;
   const _CaptionButton({
     required this.tooltip,
     required this.icon,
     required this.onTap,
-    this.iconSize = AppIcons.topBarSize,
     this.danger = false,
   });
 
@@ -92,7 +90,7 @@ class _CaptionButtonState extends State<_CaptionButton> {
               height: 44,
               decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(12)),
               alignment: Alignment.center,
-              child: AppIcon(widget.icon, size: widget.iconSize, color: fg),
+              child: AppIcon(widget.icon, size: AppIcons.topBarSize, color: fg),
             ),
           ),
         ),

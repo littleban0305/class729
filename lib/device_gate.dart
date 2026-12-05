@@ -644,81 +644,32 @@ class _BigScreenAttendancePageState extends State<BigScreenAttendancePage> {
   }
 }
 
-/// 公開版 v1.0：先加入班級（驗證加入碼），成功才儲存班級代碼。成功回傳 null，失敗回傳錯誤文字。
-Future<String?> joinThenSetClassId(AppState state, String code, String joinKey) async {
-  final id = code.trim();
-  if (id.isNotEmpty && kFirebaseConfigured && firebaseRuntimeReady) {
-    final error = await state.cloud.joinClass(id, joinKey).timeout(
-          const Duration(seconds: 15),
-          onTimeout: () => '連線逾時（15 秒）',
-        );
-    if (error != null) return error;
-  }
-  await state.setClassId(id);
-  return null;
-}
-
 Future<void> showDeviceSettingsDialog(BuildContext context, AppState state) async {
   final controller = TextEditingController(text: state.classId);
-  final joinKeyController = TextEditingController();
-  String? error;
-  bool busy = false;
   await showDialog<void>(
     context: context,
-    builder: (dialogContext) => StatefulBuilder(
-      builder: (dialogContext, setDialogState) => AlertDialog(
-        title: const Text('大屏裝置設定'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            TextField(
-              controller: controller,
-              decoration: const InputDecoration(labelText: '班級代碼（與教師端相同才能同步）'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: joinKeyController,
-              decoration: const InputDecoration(labelText: '加入碼（這台第一次加入時才需要）'),
-            ),
-            if (error != null) ...[
-              const SizedBox(height: 10),
-              Text(error!, style: TextStyle(color: Theme.of(dialogContext).colorScheme.error)),
-            ],
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: busy
-                ? null
-                : () async {
-                    setDialogState(() {
-                      busy = true;
-                      error = null;
-                    });
-                    final result = await joinThenSetClassId(state, controller.text, joinKeyController.text);
-                    if (!dialogContext.mounted) return;
-                    if (result == null) {
-                      Navigator.pop(dialogContext);
-                    } else {
-                      setDialogState(() {
-                        busy = false;
-                        error = result;
-                      });
-                    }
-                  },
-            child: Text(busy ? '連線中…' : '儲存'),
-          ),
-        ],
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('大屏裝置設定'),
+      content: TextField(
+        controller: controller,
+        decoration: const InputDecoration(labelText: '班級代碼（與教師端相同才能同步）'),
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            await state.setClassId(controller.text.trim());
+            if (dialogContext.mounted) Navigator.pop(dialogContext);
+          },
+          child: const Text('儲存'),
+        ),
+      ],
     ),
   );
   controller.dispose();
-  joinKeyController.dispose();
 }
 
 class TeacherPinGate extends StatefulWidget {
@@ -1016,7 +967,6 @@ class CloudDevicePage extends StatefulWidget {
 
 class _CloudDevicePageState extends State<CloudDevicePage> {
   late final TextEditingController classIdController;
-  final joinKeyController = TextEditingController();
   String? message;
   bool busy = false;
 
@@ -1029,7 +979,6 @@ class _CloudDevicePageState extends State<CloudDevicePage> {
   @override
   void dispose() {
     classIdController.dispose();
-    joinKeyController.dispose();
     super.dispose();
   }
 
@@ -1098,44 +1047,23 @@ class _CloudDevicePageState extends State<CloudDevicePage> {
                   labelText: '班級代碼（大屏裝置需輸入相同代碼）',
                 ),
               );
-              final joinKeyEditor = TextField(
-                controller: joinKeyController,
-                decoration: const InputDecoration(
-                  labelText: '加入碼（這台第一次加入時才需要）',
-                ),
-              );
               final save = FilledButton(
-                onPressed: busy
-                    ? null
-                    : () async {
-                        setState(() {
-                          busy = true;
-                          message = null;
-                        });
-                        final error = await joinThenSetClassId(
-                            widget.state, classIdController.text, joinKeyController.text);
-                        if (error == null) {
-                          await widget.state.setDeviceRole(widget.state.deviceRole);
-                          widget.state.cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
-                        }
-                        if (!mounted) return;
-                        setState(() {
-                          busy = false;
-                          message = error ?? '班級代碼已儲存';
-                        });
-                      },
+                onPressed: () async {
+                  await widget.state.setClassId(classIdController.text.trim());
+                  await widget.state.setDeviceRole(widget.state.deviceRole);
+                  widget.state.cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
+                  setState(() => message = '班級代碼已儲存');
+                },
                 child: const Text('儲存代碼'),
               );
               return compact
                   ? Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [editor, const SizedBox(height: 10), joinKeyEditor, const SizedBox(height: 10), save],
+                      children: [editor, const SizedBox(height: 10), save],
                     )
                   : Row(
                       children: [
                         Expanded(child: editor),
-                        const SizedBox(width: 12),
-                        Expanded(child: joinKeyEditor),
                         const SizedBox(width: 12),
                         save,
                       ],
@@ -1187,37 +1115,24 @@ class WebTeacherEntry extends StatefulWidget {
 
 class _WebTeacherEntryState extends State<WebTeacherEntry> {
   final _code = TextEditingController();
-  final _joinKey = TextEditingController();
   bool _busy = false;
-  String? _joinError;
 
   @override
   void dispose() {
     _code.dispose();
-    _joinKey.dispose();
     super.dispose();
   }
 
   Future<void> _submit() async {
     final code = _code.text.trim();
     if (code.isEmpty || _busy) return;
-    setState(() {
-      _busy = true;
-      _joinError = null;
-    });
-    String? error;
+    setState(() => _busy = true);
     try {
-      // 公開版 v1.0：先用加入碼加入班級，成功才存班級代碼
-      error = await joinThenSetClassId(widget.state, code, _joinKey.text).timeout(const Duration(seconds: 30));
+      await widget.state.setClassId(code).timeout(const Duration(seconds: 15));
     } catch (_) {
       // 逾時也沒關係，班級代碼已經存好，下一頁會再讀一次並顯示錯誤
     }
-    if (mounted) {
-      setState(() {
-        _busy = false;
-        _joinError = error;
-      });
-    }
+    if (mounted) setState(() => _busy = false);
   }
 
   @override
@@ -1250,18 +1165,6 @@ class _WebTeacherEntryState extends State<WebTeacherEntry> {
                     decoration: const InputDecoration(labelText: '班級代碼'),
                     onSubmitted: (_) => _submit(),
                   ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _joinKey,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 18),
-                    decoration: const InputDecoration(labelText: '加入碼（這台第一次加入時才需要）'),
-                    onSubmitted: (_) => _submit(),
-                  ),
-                  if (_joinError != null) ...[
-                    const SizedBox(height: 10),
-                    Text(_joinError!, textAlign: TextAlign.center, style: TextStyle(color: scheme.error)),
-                  ],
                   const SizedBox(height: 16),
                   SizedBox(
                     height: 56,

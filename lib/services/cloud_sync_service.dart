@@ -5,15 +5,6 @@ import 'package:flutter/foundation.dart';
 import '../firebase_config_flag.dart';
 import 'auth_service.dart';
 
-/// 公開版 v1.0：沒有雲端權限時丟出的錯誤（toString 就是中文說明）
-class CloudAccessError implements Exception {
-  final String message;
-  const CloudAccessError(this.message);
-
-  @override
-  String toString() => message;
-}
-
 /// 雲端同步服務：
 /// - classes/{classId}：大屏可公開讀取的資料（提醒、座位、課表、聯絡簿、今日簽到狀態）
 /// - classes/{classId}/private/state：教師私有完整資料，需要 Firebase Auth
@@ -57,74 +48,6 @@ class CloudSyncService {
 
   Future<void> _ensureWriteUser() async {
     await _ensureAuthenticatedUser();
-  }
-
-  // ── 公開版 v1.0：權限錯誤翻成看得懂的中文 ──
-
-  static Object _friendly(Object error) {
-    if (error is FirebaseException && error.code == 'permission-denied') {
-      return const CloudAccessError('沒有雲端權限：這台裝置還沒加入班級，或班級方案（Pro／VIP）已到期');
-    }
-    return error;
-  }
-
-  Future<T> _guard<T>(Future<T> Function() body) async {
-    try {
-      return await body();
-    } catch (error) {
-      final friendly = _friendly(error);
-      if (identical(friendly, error)) rethrow;
-      throw friendly;
-    }
-  }
-
-  Stream<T> _guardStream<T>(Stream<T> stream) =>
-      stream.handleError((Object error) => throw _friendly(error));
-
-  // ── 公開版 v1.0：加入班級（成員登記）和方案 ──
-
-  /// 這台裝置加入班級：classes/{classId}/members/{uid}。
-  /// 已經加入過就直接成功（加入碼可以不填）。成功回傳 null，失敗回傳錯誤文字。
-  Future<String?> joinClass(String classId, String joinKey) async {
-    final db = _db;
-    final id = _normalizeClassId(classId);
-    if (db == null) return 'Firebase 尚未初始化';
-    if (id.isEmpty) return '請先輸入班級代碼';
-    try {
-      final user = await _ensureAuthenticatedUser();
-      final ref = _classes(db).doc(id).collection('members').doc(user.uid);
-      final existing = await ref.get();
-      if (existing.exists) return null;
-      final key = joinKey.trim();
-      if (key.isEmpty) return '這台裝置還沒加入班級「$id」，請輸入加入碼';
-      await ref.set({
-        'joinKey': key,
-        'joinedAt': FieldValue.serverTimestamp(),
-      });
-      return null;
-    } on FirebaseException catch (error) {
-      if (error.code == 'permission-denied') {
-        return '加入失敗：加入碼錯誤，或班級「$id」沒有有效的 Pro／VIP 方案';
-      }
-      return '加入失敗：${error.message ?? error.code}';
-    } catch (error) {
-      return '加入失敗：$error';
-    }
-  }
-
-  /// 讀取班級方案：plans/{classId}（plan、expiresAt）。沒有權限或沒有資料回傳 null。
-  Future<Map<String, dynamic>?> fetchPlan(String classId) async {
-    final db = _db;
-    final id = _normalizeClassId(classId);
-    if (db == null || id.isEmpty) return null;
-    try {
-      await _ensureAuthenticatedUser();
-      final snapshot = await db.collection('plans').doc(id).get();
-      return snapshot.data();
-    } catch (error) {
-      debugPrint('[CloudSyncService] fetchPlan failed: $error');
-      return null;
-    }
   }
 
   Map<String, dynamic> _publicData(Map<String, dynamic> data) {
@@ -198,14 +121,14 @@ class CloudSyncService {
   }
 
   Future<void> pushPublicState(
-      String classId, Map<String, dynamic> data) => _guard(() async {
+      String classId, Map<String, dynamic> data) async {
     final db = _db;
     final id = classId.trim();
     if (db == null) throw StateError('Firebase 尚未初始化');
     if (id.isEmpty) throw StateError('請先設定班級代碼');
     await _ensureWriteUser();
     await _classes(db).doc(id).set(_publicData(data), SetOptions(merge: true));
-  });
+  }
 
   String _normalizeClassId(String value) {
     final trimmed = value.trim();
@@ -213,7 +136,7 @@ class CloudSyncService {
   }
 
   Future<void> pushPublicDiary(
-      String classId, Map<String, dynamic> data) => _guard(() async {
+      String classId, Map<String, dynamic> data) async {
     final db = _db;
     final id = _normalizeClassId(classId);
     if (db == null) throw StateError('Firebase 尚未初始化');
@@ -223,9 +146,9 @@ class CloudSyncService {
       'diaryEntries': data['diaryEntries'] ?? <dynamic>[],
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
-  });
+  }
 
-  Future<void> pushState(String classId, Map<String, dynamic> data) => _guard(() async {
+  Future<void> pushState(String classId, Map<String, dynamic> data) async {
     final db = _db;
     final id = _normalizeClassId(classId);
     if (db == null) throw StateError('Firebase 尚未初始化');
@@ -251,10 +174,10 @@ class CloudSyncService {
         .collection('private')
         .doc('state')
         .set(mergedPrivate, SetOptions(merge: true));
-  });
+  }
 
   /// 只寫入有變的公開欄位（merge），沒改到的欄位不會被這台裝置的舊資料蓋掉
-  Future<void> pushPublicFields(String classId, Map<String, dynamic> fields) => _guard(() async {
+  Future<void> pushPublicFields(String classId, Map<String, dynamic> fields) async {
     final db = _db;
     final id = _normalizeClassId(classId);
     if (db == null) throw StateError('Firebase 尚未初始化');
@@ -265,10 +188,10 @@ class CloudSyncService {
       ...fields,
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
-  });
+  }
 
   /// 只寫入有變的教師私有欄位（merge）
-  Future<void> pushPrivateFields(String classId, Map<String, dynamic> fields) => _guard(() async {
+  Future<void> pushPrivateFields(String classId, Map<String, dynamic> fields) async {
     final db = _db;
     final id = _normalizeClassId(classId);
     if (db == null) throw StateError('Firebase 尚未初始化');
@@ -280,10 +203,10 @@ class CloudSyncService {
       'teacherPassword': FieldValue.delete(),
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
-  });
+  }
 
   Future<void> pushAttendanceToday(
-      String classId, Map<String, dynamic> data) => _guard(() async {
+      String classId, Map<String, dynamic> data) async {
     final db = _db;
     final id = _normalizeClassId(classId);
     if (db == null) throw StateError('Firebase 尚未初始化');
@@ -314,9 +237,9 @@ class CloudSyncService {
       'attendanceRecords': mergedRecords.values.toList(),
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
-  });
+  }
 
-  Future<Map<String, dynamic>?> fetchState(String classId) => _guard(() async {
+  Future<Map<String, dynamic>?> fetchState(String classId) async {
     final db = _db;
     final id = _normalizeClassId(classId);
     if (db == null) throw StateError('Firebase 尚未初始化');
@@ -330,20 +253,20 @@ class CloudSyncService {
     // 相容舊版：如果以前只有 classes/{classId}，仍可讀取舊的整包資料。
     final publicSnapshot = await _classes(db).doc(id).get();
     return publicSnapshot.data();
-  });
+  }
 
   Stream<Map<String, dynamic>?> watchPrivateState(String classId) {
     final db = _db;
     final id = classId.trim();
     if (db == null || id.isEmpty) return const Stream.empty();
-    return _guardStream(Stream.fromFuture(_ensureAuthenticatedUser()).asyncExpand((_) {
+    return Stream.fromFuture(_ensureAuthenticatedUser()).asyncExpand((_) {
       return _classes(db)
           .doc(id)
           .collection('private')
           .doc('state')
           .snapshots(includeMetadataChanges: true)
           .map((doc) => doc.data());
-    }));
+    });
   }
 
   Stream<Map<String, dynamic>?> watchState(String classId) =>
@@ -368,7 +291,7 @@ class CloudSyncService {
   }
 
   Future<void> pushRegistration(
-      String classId, Map<String, dynamic> data) => _guard(() async {
+      String classId, Map<String, dynamic> data) async {
     final db = _db;
     final id = classId.trim();
     if (db == null) throw StateError('Firebase 尚未初始化');
@@ -381,10 +304,10 @@ class CloudSyncService {
       'source': 'bigscreen',
       'submittedAt': FieldValue.serverTimestamp(),
     });
-  });
+  }
 
   Future<void> updateRegistration(
-      String classId, String id, Map<String, dynamic> data) => _guard(() async {
+      String classId, String id, Map<String, dynamic> data) async {
     final db = _db;
     final classKey = classId.trim();
     if (db == null || classKey.isEmpty || id.isEmpty) return;
@@ -394,19 +317,19 @@ class CloudSyncService {
         .collection('submissions')
         .doc(id)
         .set(data, SetOptions(merge: true));
-  });
+  }
 
-  Future<void> deleteRegistration(String classId, String id) => _guard(() async {
+  Future<void> deleteRegistration(String classId, String id) async {
     final db = _db;
     final classKey = classId.trim();
     if (db == null || classKey.isEmpty || id.isEmpty) return;
     await _ensureWriteUser();
     await _classes(db).doc(classKey).collection('submissions').doc(id).delete();
-  });
+  }
 
   // ── 通知：classes/{classId}/events（target = 'teacher' 或 'bigscreen'）──
 
-  Future<void> pushEvent(String classId, {required String target, required String title, String body = ''}) => _guard(() async {
+  Future<void> pushEvent(String classId, {required String target, required String title, String body = ''}) async {
     final db = _db;
     final id = classId.trim();
     if (db == null || id.isEmpty) return;
@@ -418,13 +341,13 @@ class CloudSyncService {
       'body': body,
       'at': now,
     });
-  });
+  }
 
   Stream<List<Map<String, dynamic>>> watchEvents(String classId, String target) {
     final db = _db;
     final id = classId.trim();
     if (db == null || id.isEmpty) return const Stream.empty();
-    return _guardStream(Stream.fromFuture(_ensureAuthenticatedUser()).asyncExpand((_) {
+    return Stream.fromFuture(_ensureAuthenticatedUser()).asyncExpand((_) {
       return _classes(db)
           .doc(id)
           .collection('events')
@@ -432,24 +355,24 @@ class CloudSyncService {
           .limitToLast(200)
           .snapshots()
           .map((s) => s.docs.map((d) => d.data()).where((e) => e['target'] == target).toList().reversed.toList());
-    }));
+    });
   }
 
   // ── 教師評分：classes/{classId}/ratings ──
 
-  Future<void> pushRating(String classId, Map<String, dynamic> rating) => _guard(() async {
+  Future<void> pushRating(String classId, Map<String, dynamic> rating) async {
     final db = _db;
     final id = classId.trim();
     if (db == null || id.isEmpty) return;
     await _ensureWriteUser();
     await _classes(db).doc(id).collection('ratings').doc(rating['id'] as String).set(rating);
-  });
+  }
 
   Stream<List<Map<String, dynamic>>> watchRatings(String classId) {
     final db = _db;
     final id = classId.trim();
     if (db == null || id.isEmpty) return const Stream.empty();
-    return _guardStream(Stream.fromFuture(_ensureAuthenticatedUser()).asyncExpand((_) {
+    return Stream.fromFuture(_ensureAuthenticatedUser()).asyncExpand((_) {
       return _classes(db)
           .doc(id)
           .collection('ratings')
@@ -457,20 +380,20 @@ class CloudSyncService {
           .limit(500)
           .snapshots()
           .map((s) => s.docs.map((d) => d.data()).toList());
-    }));
+    });
   }
 
-  Future<void> deleteRating(String classId, String ratingId) => _guard(() async {
+  Future<void> deleteRating(String classId, String ratingId) async {
     final db = _db;
     final id = classId.trim();
     if (db == null || id.isEmpty) return;
     await _ensureWriteUser();
     await _classes(db).doc(id).collection('ratings').doc(ratingId).delete();
-  });
+  }
 
   // ── 詢問（大屏 ↔ 教師聊天）：classes/{classId}/chat ──
 
-  Future<void> pushChatMessage(String classId, {required String from, required String text}) => _guard(() async {
+  Future<void> pushChatMessage(String classId, {required String from, required String text}) async {
     final db = _db;
     final id = classId.trim();
     if (db == null) throw StateError('Firebase 尚未初始化');
@@ -484,13 +407,13 @@ class CloudSyncService {
       'text': text,
       'at': now,
     });
-  });
+  }
 
   Stream<List<Map<String, dynamic>>> watchChat(String classId) {
     final db = _db;
     final id = classId.trim();
     if (db == null || id.isEmpty) return const Stream.empty();
-    return _guardStream(Stream.fromFuture(_ensureAuthenticatedUser()).asyncExpand((_) {
+    return Stream.fromFuture(_ensureAuthenticatedUser()).asyncExpand((_) {
       return _classes(db)
           .doc(id)
           .collection('chat')
@@ -498,10 +421,10 @@ class CloudSyncService {
           .limitToLast(300)
           .snapshots()
           .map((snapshot) => snapshot.docs.map((doc) => doc.data()).toList());
-    }));
+    });
   }
 
-  Future<void> clearChat(String classId) => _guard(() async {
+  Future<void> clearChat(String classId) async {
     final db = _db;
     final id = classId.trim();
     if (db == null || id.isEmpty) return;
@@ -512,16 +435,16 @@ class CloudSyncService {
       batch.delete(d.reference);
     }
     await batch.commit();
-  });
+  }
 
   Stream<List<Map<String, dynamic>>> watchRegistrations(String classId) {
     final db = _db;
     final id = classId.trim();
     if (db == null || id.isEmpty) return const Stream.empty();
-    return _guardStream(Stream.fromFuture(_ensureAuthenticatedUser()).asyncExpand((_) {
+    return Stream.fromFuture(_ensureAuthenticatedUser()).asyncExpand((_) {
       return _classes(db).doc(id).collection('submissions').snapshots().map(
             (snapshot) => snapshot.docs.map((doc) => doc.data()).toList(),
           );
-    }));
+    });
   }
 }

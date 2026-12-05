@@ -6070,10 +6070,8 @@ class _AppInfoSettingsPage extends StatefulWidget {
 
 class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
   final _classIdController = TextEditingController();
-  final _joinKeyController = TextEditingController();
   final _bigScreenPinController = TextEditingController();
   String _version = '讀取中...';
-  bool _joining = false;
 
   @override
   void initState() {
@@ -6085,7 +6083,6 @@ class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
   @override
   void dispose() {
     _classIdController.dispose();
-    _joinKeyController.dispose();
     _bigScreenPinController.dispose();
     _officerPinController.dispose();
     super.dispose();
@@ -6098,18 +6095,12 @@ class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
   }
 
   Future<void> _saveClassId() async {
-    if (_joining) return;
-    setState(() => _joining = true);
-    // 公開版 v1.0：先用加入碼加入班級，成功才存班級代碼
-    final error = await joinThenSetClassId(widget.state, _classIdController.text, _joinKeyController.text);
-    if (error == null) {
-      await widget.state.setDeviceRole(widget.state.deviceRole);
-      widget.state.cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
-    }
+    await widget.state.setClassId(_classIdController.text.trim());
+    await widget.state.setDeviceRole(widget.state.deviceRole);
+    widget.state.cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
     if (!mounted) return;
-    setState(() => _joining = false);
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(error ?? '班級代碼已儲存')),
+      const SnackBar(content: Text('班級代碼已儲存')),
     );
   }
 
@@ -6223,21 +6214,13 @@ class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
                     border: OutlineInputBorder(),
                   ),
                 ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _joinKeyController,
-                  decoration: const InputDecoration(
-                    labelText: '加入碼（這台第一次加入時才需要）',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
                 const SizedBox(height: 14),
                 Align(
                   alignment: Alignment.centerRight,
                   child: FilledButton.icon(
-                    onPressed: _joining ? null : _saveClassId,
+                    onPressed: _saveClassId,
                     icon: const Icon(Icons.save_outlined),
-                    label: Text(_joining ? '連線中…' : '儲存班級代碼'),
+                    label: const Text('儲存班級代碼'),
                   ),
                 ),
               ],

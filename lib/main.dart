@@ -15,6 +15,7 @@ import 'package:window_manager/window_manager.dart';
 import 'app_window_controls.dart';
 import 'app_state.dart';
 import 'app_update_service.dart';
+import 'rating_popup.dart';
 import 'windows_updater.dart';
 import 'device_gate.dart';
 import 'firebase_config_flag.dart';
@@ -238,8 +239,18 @@ void _logError(Object error, StackTrace? stack) {
   } catch (_) {}
 }
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 教師評分小視窗：大屏用同一個 exe 加 --rating 另外開的（不讀資料、不連雲端）
+  if (!kIsWeb && args.contains('--rating')) {
+    await runRatingPopup(args);
+    return;
+  }
+  // 自動更新：新版的 exe 用 --apply-update 打開，負責把自己複製到原本的資料夾再重開（不開視窗）
+  if (!kIsWeb && Platform.isWindows && args.contains('--apply-update')) {
+    await runApplyUpdate(args);
+    return;
+  }
   FlutterError.onError = (details) {
     FlutterError.presentError(details);
     _logError(details.exception, details.stack);
@@ -307,6 +318,13 @@ Future<void> main() async {
   }
   // 自動更新關掉 app 之前，先把還沒存完／還沒推上雲端的修改存完
   beforeUpdateRestart = state.flushSave;
+  // 關軟體（右上角叉叉、Alt+F4、工作列關閉）之前也先存完、推上雲端（最多等 5 秒）
+  if (isDesktopPlatform) {
+    try {
+      await windowManager.setPreventClose(true);
+      windowManager.addListener(_FlushOnClose(state));
+    } catch (_) {}
+  }
   runApp(SevenTwentyNineApp(state: state));
   // 準備 exe 旁邊的「頭像」資料夾（第一次會自動建立並放入目前的頭像和設定）
   unawaited(ExternalAvatars.init());
@@ -355,7 +373,7 @@ class _SevenTwentyNineAppState extends State<SevenTwentyNineApp> {
       if (kIsWeb) {
         // 網頁版：重新整理網頁就是最新版，不用檢查更新
       } else if (Platform.isWindows) {
-        // Windows：打開時自動檢查 GitHub Releases，有新版就自動下載、更新、重開
+        // Windows：打開時自動檢查 GitHub Releases，有新版就下載、解壓好，右下角出現「重新啟動並更新」
         checkWindowsUpdate();
       } else {
         const AppUpdateService().checkForUpdate(
@@ -406,6 +424,47 @@ class _SevenTwentyNineAppState extends State<SevenTwentyNineApp> {
                         ),
                       ),
               ),
+              // 新版已經下載、解壓好：右下角「重新啟動並更新」（按了才更新）
+              ValueListenableBuilder<String?>(
+                valueListenable: windowsUpdateReady,
+                builder: (context, tag, _) => ValueListenableBuilder<String?>(
+                  valueListenable: windowsUpdateStatus,
+                  builder: (context, msg, _) => tag == null || msg != null
+                      ? const SizedBox.shrink()
+                      : Align(
+                          alignment: Alignment.bottomRight,
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: 28, bottom: 28),
+                            child: Material(
+                              color: AppTokens.accent,
+                              shape: const StadiumBorder(side: BorderSide(color: AppTokens.ink, width: 1)),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(22, 8, 8, 8),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text('新版 $tag 已準備好',
+                                        style: const TextStyle(
+                                            fontSize: 17, fontWeight: FontWeight.w800, color: AppTokens.ink)),
+                                    const SizedBox(width: 14),
+                                    FilledButton.icon(
+                                      style: FilledButton.styleFrom(
+                                        backgroundColor: AppTokens.ink,
+                                        foregroundColor: const Color(0xFFFFFFFE),
+                                        minimumSize: const Size(0, 48),
+                                      ),
+                                      onPressed: applyWindowsUpdate,
+                                      icon: const Icon(Icons.restart_alt),
+                                      label: const Text('重新啟動並更新', style: TextStyle(fontSize: 16)),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                ),
+              ),
             ],
           ),
           home: DeviceRoleGate(state: widget.state),
@@ -432,16 +491,138 @@ class _AppBackdrop extends StatelessWidget {
   }
 }
 
+/// 關軟體前先把還沒存完／還沒推上雲端的修改存完，再真的關掉
+class _FlushOnClose with WindowListener {
+  final AppState state;
+  _FlushOnClose(this.state);
+  bool _closing = false;
+
+  @override
+  Future<void> onWindowClose() async {
+    if (_closing) return;
+    _closing = true;
+    try {
+      await state.flushSave().timeout(const Duration(seconds: 5));
+    } catch (_) {}
+    await windowManager.destroy();
+  }
+}
+
 Future<bool> showPinEntryDialog(BuildContext context, AppState state) async {
   // 網頁版不會放在大屏上，不用 PIN 碼
   if (kIsWeb) return true;
   final pinLength = state.bigScreenExitPinLength;
-  if (pinLength == null || pinLength < 4 || pinLength > 8) return false;
+  // 還沒設定 PIN 碼：先設定（以前這裡直接回傳 false，第一次進大屏就按不了退出和設定）
+  if (pinLength == null || pinLength < 4 || pinLength > 8) {
+    return showPinSetupDialog(context, state);
+  }
   return await showDialog<bool>(
         context: context,
         builder: (_) => _PinEntryDialog(state: state, pinLength: pinLength),
       ) ??
       false;
+}
+
+/// 設定大屏 PIN 碼（4～8 位數字，輸入兩次）。force = true 時不能取消（第一次進大屏用）。
+/// 設定成功回傳 true。
+Future<bool> showPinSetupDialog(BuildContext context, AppState state, {bool force = false}) async {
+  return await showDialog<bool>(
+        context: context,
+        barrierDismissible: !force,
+        builder: (_) => _PinSetupDialog(state: state, force: force),
+      ) ??
+      false;
+}
+
+class _PinSetupDialog extends StatefulWidget {
+  final AppState state;
+  final bool force;
+  const _PinSetupDialog({required this.state, required this.force});
+
+  @override
+  State<_PinSetupDialog> createState() => _PinSetupDialogState();
+}
+
+class _PinSetupDialogState extends State<_PinSetupDialog> {
+  final _first = TextEditingController();
+  final _second = TextEditingController();
+  String? _error;
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _first.dispose();
+    _second.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final pin = _first.text.trim();
+    if (!RegExp(r'^\d{4,8}$').hasMatch(pin)) {
+      setState(() => _error = 'PIN 碼必須是 4 至 8 位數字');
+      return;
+    }
+    if (pin != _second.text.trim()) {
+      setState(() => _error = '兩次輸入的 PIN 碼不一樣');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    await widget.state.setBigScreenExitPin(pin);
+    if (mounted) Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    InputDecoration deco(String label) => InputDecoration(labelText: label, counterText: '');
+    return PopScope(
+      canPop: !widget.force,
+      child: AlertDialog(
+        title: const Text('設定大屏 PIN 碼'),
+        content: SizedBox(
+          width: 380,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('退出大屏和打開設定都要輸入這組 PIN 碼。請設定 4～8 位數字，並記下來。'),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _first,
+                autofocus: true,
+                obscureText: true,
+                maxLength: 8,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                decoration: deco('PIN 碼'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _second,
+                obscureText: true,
+                maxLength: 8,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                decoration: deco('再輸入一次'),
+                onSubmitted: (_) => _submit(),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          if (!widget.force)
+            TextButton(onPressed: () => Navigator.of(context).pop(false), child: const Text('取消')),
+          FilledButton(onPressed: _busy ? null : _submit, child: const Text('儲存')),
+        ],
+      ),
+    );
+  }
 }
 
 /// 管理者 PIN 碼：進入大屏蓋章頁前輸入。還沒設定幹部 PIN 碼時直接通過。
@@ -4932,8 +5113,8 @@ class _StudentCardState extends State<_StudentCard> with SingleTickerProviderSta
                       ],
                     ),
                   ),
-                  // 任課老師登記：按一下就傳給老師
-                  if (hasName)
+                  // 任課老師登記：按一下就傳給老師（下課時不顯示）
+                  if (hasName && widget.state.currentLesson != null)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(24, 0, 24, 18),
                       child: Column(
@@ -6070,8 +6251,10 @@ class _AppInfoSettingsPage extends StatefulWidget {
 
 class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
   final _classIdController = TextEditingController();
+  final _joinKeyController = TextEditingController();
   final _bigScreenPinController = TextEditingController();
   String _version = '讀取中...';
+  bool _joining = false;
 
   @override
   void initState() {
@@ -6083,6 +6266,7 @@ class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
   @override
   void dispose() {
     _classIdController.dispose();
+    _joinKeyController.dispose();
     _bigScreenPinController.dispose();
     _officerPinController.dispose();
     super.dispose();
@@ -6095,12 +6279,18 @@ class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
   }
 
   Future<void> _saveClassId() async {
-    await widget.state.setClassId(_classIdController.text.trim());
-    await widget.state.setDeviceRole(widget.state.deviceRole);
-    widget.state.cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
+    if (_joining) return;
+    setState(() => _joining = true);
+    // 729 v2：先用加入碼加入班級，成功才存班級代碼
+    final error = await joinThenSetClassId(widget.state, _classIdController.text, _joinKeyController.text);
+    if (error == null) {
+      await widget.state.setDeviceRole(widget.state.deviceRole);
+      widget.state.cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
+    }
     if (!mounted) return;
+    setState(() => _joining = false);
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('班級代碼已儲存')),
+      SnackBar(content: Text(error ?? '班級代碼已儲存')),
     );
   }
 
@@ -6214,13 +6404,21 @@ class _AppInfoSettingsPageState extends State<_AppInfoSettingsPage> {
                     border: OutlineInputBorder(),
                   ),
                 ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _joinKeyController,
+                  decoration: const InputDecoration(
+                    labelText: '加入碼（這台第一次加入時才需要）',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
                 const SizedBox(height: 14),
                 Align(
                   alignment: Alignment.centerRight,
                   child: FilledButton.icon(
-                    onPressed: _saveClassId,
+                    onPressed: _joining ? null : _saveClassId,
                     icon: const Icon(Icons.save_outlined),
-                    label: const Text('儲存班級代碼'),
+                    label: Text(_joining ? '連線中…' : '儲存班級代碼'),
                   ),
                 ),
               ],
@@ -7067,10 +7265,29 @@ class _BigScreenHomePageState extends State<BigScreenHomePage> {
 }
 
 /// 大屏座位表：講台在上，每格顯示座號與姓名，點擊看詳細資料。
-class BigScreenSeatGrid extends StatelessWidget {
+/// 729 v2：長按座位可以選取同學（可多選），顏色跟選號一樣；下面只有「取消選取」。
+class BigScreenSeatGrid extends StatefulWidget {
   final AppState state;
   final Set<int> highlight;
   const BigScreenSeatGrid({super.key, required this.state, this.highlight = const {}});
+
+  @override
+  State<BigScreenSeatGrid> createState() => _BigScreenSeatGridState();
+}
+
+class _BigScreenSeatGridState extends State<BigScreenSeatGrid> {
+  AppState get state => widget.state;
+  Set<int> get highlight => widget.highlight;
+
+  /// 長按選取的同學（座位 index）；有選人時點座位 = 選取／取消
+  final Set<int> _selected = {};
+
+  void _toggle(int index) {
+    if (index >= state.seats.length || state.seats[index].name.trim().isEmpty) return;
+    setState(() {
+      if (!_selected.remove(index)) _selected.add(index);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -7157,6 +7374,32 @@ class BigScreenSeatGrid extends StatelessWidget {
             ),
           ),
         ),
+        // 跟選號一樣：有選人時下面彈出「取消選取」
+        AnimatedSize(
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOutCubic,
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 320),
+            transitionBuilder: (child, animation) => FadeTransition(
+              opacity: animation,
+              child: ScaleTransition(
+                scale: CurvedAnimation(parent: animation, curve: Curves.easeOutBack, reverseCurve: Curves.easeIn),
+                child: child,
+              ),
+            ),
+            child: _selected.isNotEmpty
+                ? Padding(
+                    key: const ValueKey('clear-select'),
+                    padding: const EdgeInsets.only(top: 14),
+                    child: OutlinedButton.icon(
+                      onPressed: () => setState(_selected.clear),
+                      icon: const Icon(Icons.close),
+                      label: const Text('取消選取', style: TextStyle(fontSize: 20)),
+                    ),
+                  )
+                : const SizedBox(key: ValueKey('no-select'), width: double.infinity),
+          ),
+        ),
       ],
     );
   }
@@ -7175,7 +7418,9 @@ class BigScreenSeatGrid extends StatelessWidget {
     }
     final seat = state.seats[index];
     final picked = highlight.contains(index);
-    final color = picked
+    final selected = _selected.contains(index);
+    // 長按選取跟選號用一樣的顏色
+    final color = picked || selected
         ? scheme.primary
         : seat.gender == '男'
             ? AppTokens.seatBoy(isDark)
@@ -7186,11 +7431,13 @@ class BigScreenSeatGrid extends StatelessWidget {
       color: color,
       shape: RoundedRectangleBorder(
         borderRadius: radius,
-        side: BorderSide(color: scheme.outline, width: picked ? 3 : AppTokens.hairline),
+        side: BorderSide(color: scheme.outline, width: picked || selected ? 3 : AppTokens.hairline),
       ),
       child: InkWell(
         borderRadius: radius,
-        onTap: () => _showSeatProfile(context, state, index, seat),
+        // 有選人時：點一下 = 選取／取消；沒選人時：點一下看詳細資料
+        onTap: () => _selected.isEmpty ? _showSeatProfile(context, state, index, seat) : _toggle(index),
+        onLongPress: () => _toggle(index),
         child: SizedBox(
           width: size,
           height: size,
@@ -7211,8 +7458,9 @@ class BigScreenSeatGrid extends StatelessWidget {
         ),
       ),
     );
+    final showGroup = seat.group > 0 && state.isChineseLessonNow;
     // 國文課：左上角顯示第幾組
-    if (seat.group > 0 && state.isChineseLessonNow) {
+    if (showGroup) {
       return SizedBox(
         width: size,
         height: size,
@@ -7221,10 +7469,10 @@ class BigScreenSeatGrid extends StatelessWidget {
           children: [
             cell,
             Positioned(
-              left: -6,
-              top: -6,
-              child: IgnorePointer(child: ChineseGroupBadge(group: seat.group, fontSize: (size * 0.13).clamp(11.0, 22.0))),
-            ),
+                left: -6,
+                top: -6,
+                child: IgnorePointer(child: ChineseGroupBadge(group: seat.group, fontSize: (size * 0.13).clamp(11.0, 22.0))),
+              ),
           ],
         ),
       );
@@ -8087,7 +8335,7 @@ class _StampPageState extends State<StampPage> {
                           final i = indexes[k];
                           final seat = state.seats[i];
                           final on = selected.contains(i);
-                          // 扣章是累積計算（不是只算本週），滿 5 個就要懲罰
+                          // 累積扣章數（只顯示，不再判斷滿 5 個）
                           final minus = totalCount(seat.number, '扣章');
                           final color = on
                               ? scheme.primary
@@ -8114,17 +8362,6 @@ class _StampPageState extends State<StampPage> {
                                       children: [
                                         Text(seat.number,
                                             style: TextStyle(fontSize: 14, color: scheme.onSurfaceVariant)),
-                                        const Spacer(),
-                                        if (minus >= 5)
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-                                            decoration: BoxDecoration(
-                                              color: scheme.errorContainer,
-                                              borderRadius: BorderRadius.circular(6),
-                                            ),
-                                            child: Text('反省單',
-                                                style: TextStyle(fontSize: 12, color: scheme.onErrorContainer)),
-                                          ),
                                       ],
                                     ),
                                     Text(seat.name,
@@ -11631,19 +11868,13 @@ class LessonRatingWatcher extends StatefulWidget {
   State<LessonRatingWatcher> createState() => _LessonRatingWatcherState();
 }
 
-class _LessonRatingWatcherState extends State<LessonRatingWatcher> with WindowListener {
+class _LessonRatingWatcherState extends State<LessonRatingWatcher> {
   Timer? _timer;
-  /// 小視窗模式：大屏原本沒在最前面時，視窗縮成只有評分卡片那麼大（看不到軟體本身）
-  bool _compact = false;
-  static const _compactSize = Size(840, 500);
-  /// 縮成小視窗前的狀態，送出後還原
-  ({Rect bounds, bool maximized, bool fullScreen, bool visible})? _saved;
-  /// 送出後視窗是最小化的；下次老師把它叫回來時再放大成原本的樣子
-  bool _maximizeOnRestore = false;
-  bool _fullScreenOnRestore = false;
   /// 這次開機已經跳過（評分或關掉）的課，避免同一分鐘一直跳
   final _handled = <String>{};
   ({String key, String date, int lesson, String subject})? _due;
+  /// 評分小視窗開著（主視窗不顯示評分畫面）
+  bool _popupOpen = false;
   int stars = 0;
   int hover = 0;
   bool sent = false;
@@ -11655,36 +11886,13 @@ class _LessonRatingWatcherState extends State<LessonRatingWatcher> with WindowLi
     WidgetsBinding.instance.addPostFrameCallback((_) => _check());
     _timer = Timer.periodic(const Duration(seconds: 1), (_) => _check());
     widget.state.addListener(_onState);
-    if (widget.bringToFront && isDesktopPlatform) windowManager.addListener(this);
   }
 
   @override
   void dispose() {
     _timer?.cancel();
     widget.state.removeListener(_onState);
-    if (widget.bringToFront && isDesktopPlatform) windowManager.removeListener(this);
     super.dispose();
-  }
-
-  @override
-  void onWindowRestore() => unawaited(_applyRestoreSize());
-
-  @override
-  void onWindowFocus() => unawaited(_applyRestoreSize());
-
-  Future<void> _applyRestoreSize() async {
-    if (_compact || (!_maximizeOnRestore && !_fullScreenOnRestore)) return;
-    final full = _fullScreenOnRestore;
-    final max = _maximizeOnRestore;
-    _maximizeOnRestore = false;
-    _fullScreenOnRestore = false;
-    try {
-      if (full) {
-        await windowManager.setFullScreen(true);
-      } else if (max) {
-        await windowManager.maximize();
-      }
-    } catch (_) {}
   }
 
   // 資料變動時可能正在畫畫面，延到下一個畫面再檢查
@@ -11709,68 +11917,49 @@ class _LessonRatingWatcherState extends State<LessonRatingWatcher> with WindowLi
       if (e.weekday != now.weekday - 1 || _norm(e.endTime) != hm) continue;
       final key = '${date}_${e.lesson}';
       if (_handled.contains(key) || state.isLessonRated(key)) continue;
+      final due = (key: key, date: date, lesson: e.lesson, subject: e.subject.isEmpty ? '自習' : e.subject);
+      _handled.add(key);
       setState(() {
-        _due = (key: key, date: date, lesson: e.lesson, subject: e.subject.isEmpty ? '自習' : e.subject);
+        _due = due;
         stars = 0;
         hover = 0;
         sent = false;
+        _popupOpen = widget.bringToFront && !kIsWeb && Platform.isWindows;
       });
-      _bringToFront(true);
+      if (_popupOpen) unawaited(_runPopup(due));
       return;
     }
   }
 
-  /// 評分時：
-  /// - 大屏本來就在最前面：直接蓋在軟體上（跟以前一樣）
-  /// - 大屏被最小化或在其他視窗後面：視窗縮成只有評分卡片的小視窗、固定在最上層，看不到軟體本身；
-  ///   送出後視窗直接收回（最小化），下次叫回來會恢復原本的大小
-  Future<void> _bringToFront(bool on) async {
-    if (!widget.bringToFront || !isDesktopPlatform) return;
+  /// 大屏（Windows）：另外開一個右下角的評分小視窗，主視窗完全不動（以前把主視窗縮小再還原，送出後軟體會不見）
+  Future<void> _runPopup(({String key, String date, int lesson, String subject}) d) async {
+    var started = false;
+    int? result;
     try {
-      if (on) {
-        final minimized = await windowManager.isMinimized();
-        final visible = await windowManager.isVisible();
-        final focused = await windowManager.isFocused();
-        if (!minimized && visible && focused) {
-          await windowManager.setAlwaysOnTop(true);
-          return;
-        }
-        _saved = (
-          bounds: await windowManager.getBounds(),
-          maximized: _maximizeOnRestore || await windowManager.isMaximized(),
-          fullScreen: _fullScreenOnRestore || await windowManager.isFullScreen(),
-          visible: visible,
-        );
-        _maximizeOnRestore = false;
-        _fullScreenOnRestore = false;
-        if (mounted) setState(() => _compact = true);
-        if (minimized) await windowManager.restore();
-        if (await windowManager.isFullScreen()) await windowManager.setFullScreen(false);
-        if (await windowManager.isMaximized()) await windowManager.unmaximize();
-        await windowManager.setMinimumSize(const Size(400, 300));
-        await windowManager.setSize(_compactSize);
-        await windowManager.center();
-        await windowManager.show();
-        await windowManager.setAlwaysOnTop(true);
-        await windowManager.focus();
-      } else {
-        await windowManager.setAlwaysOnTop(false);
-        if (!_compact) return;
-        final saved = _saved;
-        _saved = null;
-        // 先藏起來再還原大小，畫面上不會閃出整個軟體
-        await windowManager.hide();
-        await windowManager.setMinimumSize(const Size(900, 620));
-        if (saved != null) await windowManager.setBounds(saved.bounds);
-        if (mounted) setState(() => _compact = false);
-        if (saved == null || saved.visible) {
-          await windowManager.minimize();
-          _maximizeOnRestore = saved?.maximized ?? true;
-          _fullScreenOnRestore = saved?.fullScreen ?? false;
-        }
-      }
-    } catch (_) {
-      if (!on && mounted) setState(() => _compact = false);
+      result = await openRatingPopup(subject: d.subject, started: () => started = true);
+    } catch (error) {
+      debugPrint('[LessonRatingWatcher] 評分小視窗開不起來：$error');
+    }
+    if (!mounted) return;
+    if (!started) {
+      // 小視窗開不起來：改用軟體裡面的評分畫面
+      setState(() => _popupOpen = false);
+      return;
+    }
+    if (result != null) {
+      await widget.state.submitLessonRating(
+        key: d.key,
+        date: d.date,
+        lesson: d.lesson,
+        subject: d.subject,
+        stars: result,
+      );
+    }
+    if (mounted) {
+      setState(() {
+        _popupOpen = false;
+        _due = null;
+      });
     }
   }
 
@@ -11778,7 +11967,6 @@ class _LessonRatingWatcherState extends State<LessonRatingWatcher> with WindowLi
     final d = _due;
     if (d == null || stars == 0 || sent) return;
     setState(() => sent = true);
-    _handled.add(d.key);
     await widget.state.submitLessonRating(
       key: d.key,
       date: d.date,
@@ -11787,33 +11975,16 @@ class _LessonRatingWatcherState extends State<LessonRatingWatcher> with WindowLi
       stars: stars,
     );
     await Future<void>.delayed(const Duration(milliseconds: 900));
-    await _bringToFront(false);
     if (mounted) setState(() => _due = null);
   }
 
   @override
   Widget build(BuildContext context) {
     final d = _due;
-    if (d == null) return const SizedBox.shrink();
+    if (d == null || _popupOpen) return const SizedBox.shrink();
     final scheme = Theme.of(context).colorScheme;
     final shown = hover > 0 ? hover : stars;
     final content = _card(scheme, shown);
-    if (_compact) {
-      // 小視窗：整個視窗只有評分卡片，後面的軟體完全蓋住；拖背景可以移動視窗
-      return GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onPanStart: (_) => windowManager.startDragging(),
-        child: ColoredBox(
-          color: scheme.surfaceContainerLowest,
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: FittedBox(fit: BoxFit.scaleDown, child: content),
-            ),
-          ),
-        ),
-      );
-    }
     return TweenAnimationBuilder<double>(
       key: ValueKey(d.key),
       tween: Tween(begin: 0, end: 1),

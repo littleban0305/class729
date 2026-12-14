@@ -1,8 +1,15 @@
-// Windows 自動更新：從 GitHub Releases（littleban0305/class729-updater）抓最新版 729.zip，
-// 下載後交給一個小 bat 等 app 關掉、解壓蓋過舊檔、再重新打開。
+// Windows 自動更新（729 v2.1，不用 PowerShell）：
+// 1. 讀 GitHub Releases 的 version.txt，有新版就把 729.zip 下載到「下載\729更新」（舊的 zip 先刪掉）
+// 2. 軟體自己在背景解壓到「下載\729更新\新版」，確認裡面有 class_729.exe（這時候還可以繼續用）
+// 3. 畫面右下角出現「重新啟動並更新」，按了才更新：
+//    打開「新版」資料夾裡的 class_729.exe --apply-update，自己關掉；
+//    新版等舊版關掉後，把自己複製到原本的資料夾，再從原本的位置打開 729
+// 4. 失敗的話下次打開會顯示原因，可以手動把「下載\729更新」裡的 zip 解壓縮蓋過去
+// 紀錄檔：729 資料夾裡的 729_update_log.txt
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
@@ -10,8 +17,46 @@ import 'package:package_info_plus/package_info_plus.dart';
 /// 放更新檔的公開 repo（Releases 裡要有 729.zip）
 const kUpdateRepo = 'littleban0305/class729-updater';
 
-/// 畫面上方顯示的更新狀態（null = 不顯示）
+/// Releases 裡的檔名（pack.bat 會一起上傳）
+const kUpdateZip = '729.zip';
+const kUpdateVersionFile = 'version.txt';
+
+/// 程式檔名
+const kExeName = 'class_729.exe';
+
+/// 729 v2：用 github.com 的「latest/download」網址抓檔案，不走 GitHub API，
+/// 所以不會有「同一個網路每小時只能 60 次」的限制（學校大家共用網路也沒關係）
+String _latestDownloadUrl(String file) => 'https://github.com/$kUpdateRepo/releases/latest/download/$file';
+
+/// 讀最新版的版本號：先讀 version.txt；舊的 Release 沒有 version.txt 才退回 GitHub API
+Future<({String tag, String zipUrl})?> _latestRelease() async {
+  try {
+    final res = await http.get(Uri.parse(_latestDownloadUrl(kUpdateVersionFile))).timeout(const Duration(seconds: 15));
+    if (res.statusCode == 200) {
+      final tag = res.body.trim();
+      if (tag.isNotEmpty && tag.length < 40) return (tag: tag, zipUrl: _latestDownloadUrl(kUpdateZip));
+    }
+  } catch (_) {}
+  final res = await http
+      .get(Uri.parse('https://api.github.com/repos/$kUpdateRepo/releases/latest'),
+          headers: {'Accept': 'application/vnd.github+json'})
+      .timeout(const Duration(seconds: 15));
+  if (res.statusCode != 200) return null;
+  final json = jsonDecode(res.body) as Map<String, dynamic>;
+  final tag = (json['tag_name'] ?? '').toString();
+  final assets = (json['assets'] as List? ?? []).whereType<Map>();
+  final asset = assets.firstWhere(
+    (a) => (a['name'] ?? '').toString().toLowerCase().endsWith('.zip'),
+    orElse: () => const {},
+  );
+  return (tag: tag, zipUrl: (asset['browser_download_url'] ?? '').toString());
+}
+
+/// 畫面下方顯示的更新狀態（null = 不顯示）
 final windowsUpdateStatus = ValueNotifier<String?>(null);
+
+/// 新版已經下載、解壓好（值 = 版本號）：畫面右下角顯示「重新啟動並更新」
+final windowsUpdateReady = ValueNotifier<String?>(null);
 
 bool _running = false;
 
@@ -38,7 +83,60 @@ bool isNewer(String latest, String current) {
   return false;
 }
 
-/// 檢查並自動更新。回傳給「檢查更新」按鈕顯示的訊息。
+/// 「下載\729更新」資料夾
+String get updateFolder {
+  final home = Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path;
+  return '$home\\Downloads\\729更新';
+}
+
+String get _stageDir => '$updateFolder\\新版';
+File get _readyFile => File('$updateFolder\\ready.txt');
+File get _failFile => File('$updateFolder\\更新失敗.txt');
+String _zipPathFor(String tag) => '$updateFolder\\729-${tag.replaceAll(RegExp(r'[^0-9A-Za-z.+_-]'), '_')}.zip';
+
+/// 在背景解壓（不卡畫面）
+Future<void> _extractZip(List<String> p) => extractFileToDisk(p[0], p[1]);
+
+/// 已經解壓好的新版是哪一版（沒有就 null）
+Future<String?> _stagedTag() async {
+  try {
+    if (!await _readyFile.exists()) return null;
+    if (!await File('$_stageDir\\$kExeName').exists()) return null;
+    final t = (await _readyFile.readAsString()).trim();
+    return t.isEmpty ? null : t;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 清掉解壓好的新版（zip 留著，自動更新失敗時可以手動解壓）
+Future<void> _cleanupStage() async {
+  try {
+    if (await _readyFile.exists()) await _readyFile.delete();
+  } catch (_) {}
+  try {
+    final d = Directory(_stageDir);
+    if (await d.exists()) await d.delete(recursive: true);
+  } catch (_) {}
+}
+
+/// 上次更新失敗：在畫面下方顯示原因（20 秒）
+Future<void> _reportLastFailure() async {
+  try {
+    final f = _failFile;
+    if (!await f.exists()) return;
+    final text = (await f.readAsString()).trim();
+    await f.delete();
+    final msg = '上次更新失敗：$text\n可以把「下載\\729更新」裡的 zip 解壓縮，蓋過 729 的資料夾';
+    windowsUpdateStatus.value = msg;
+    Future<void>.delayed(const Duration(seconds: 20), () {
+      if (windowsUpdateStatus.value == msg) windowsUpdateStatus.value = null;
+    });
+  } catch (_) {}
+}
+
+/// 檢查更新：有新版就下載、解壓好，畫面右下角出現「重新啟動並更新」（不會自己關掉）。
+/// 回傳給「檢查更新」按鈕顯示的訊息。
 Future<String> checkWindowsUpdate({bool manual = false}) async {
   if (kIsWeb || !Platform.isWindows) return '只有 Windows 版支援自動更新';
   if (kDebugMode && !manual) return '除錯模式不自動更新';
@@ -47,131 +145,195 @@ Future<String> checkWindowsUpdate({bool manual = false}) async {
   try {
     final info = await PackageInfo.fromPlatform();
     final current = '${info.version}+${info.buildNumber}';
-    final res = await http
-        .get(Uri.parse('https://api.github.com/repos/$kUpdateRepo/releases/latest'),
-            headers: {'Accept': 'application/vnd.github+json'})
-        .timeout(const Duration(seconds: 15));
-    if (res.statusCode != 200) return '檢查更新失敗（HTTP ${res.statusCode}）';
-    final json = jsonDecode(res.body) as Map<String, dynamic>;
-    final tag = (json['tag_name'] ?? '').toString();
+    await _reportLastFailure();
+
+    // 之前已經下載、解壓好的新版
+    final staged = await _stagedTag();
+    if (staged != null && isNewer(staged, current)) {
+      windowsUpdateReady.value = staged;
+      return '新版 $staged 已準備好，按右下角「重新啟動並更新」';
+    }
+    // 已經更新完（或是舊的），清掉
+    if (staged != null || await Directory(_stageDir).exists()) await _cleanupStage();
+
+    final latest = await _latestRelease();
+    if (latest == null) return '檢查更新失敗（連不到 GitHub）';
+    final tag = latest.tag;
     if (!isNewer(tag, current)) return '已經是最新版（$current）';
-    final assets = (json['assets'] as List? ?? []).whereType<Map>();
-    final asset = assets.firstWhere(
-      (a) => (a['name'] ?? '').toString().toLowerCase().endsWith('.zip'),
-      orElse: () => const {},
-    );
-    final url = (asset['browser_download_url'] ?? '').toString();
+    final url = latest.zipUrl;
     if (url.isEmpty) return '最新版 $tag 沒有附上 zip 檔';
 
-    windowsUpdateStatus.value = '發現新版本 $tag，正在下載…';
-    final tmp = await Directory.systemTemp.createTemp('729_update_');
-    final zip = File('${tmp.path}\\729.zip');
-    final dl = await http.Client().send(http.Request('GET', Uri.parse(url)));
-    if (dl.statusCode != 200) {
-      windowsUpdateStatus.value = null;
-      return '下載失敗（HTTP ${dl.statusCode}）';
-    }
-    final total = dl.contentLength ?? 0;
-    var got = 0;
-    final sink = zip.openWrite();
-    await for (final chunk in dl.stream) {
-      sink.add(chunk);
-      got += chunk.length;
-      if (total > 0) {
-        windowsUpdateStatus.value = '正在下載新版本 $tag…${(got * 100 / total).floor()}%';
+    // 1. 下載到「下載\729更新」，舊的 zip 先刪掉
+    final root = Directory(updateFolder);
+    await root.create(recursive: true);
+    await for (final e in root.list()) {
+      if (e is File && e.path.toLowerCase().endsWith('.zip')) {
+        try {
+          await e.delete();
+        } catch (_) {}
       }
     }
-    await sink.close();
-    // 下載不完整就不要更新（避免裝到壞掉的檔案）
-    if ((total > 0 && got != total) || got < 1024 * 1024) {
-      windowsUpdateStatus.value = null;
-      return '下載不完整（$got / $total），這次先不更新';
+    windowsUpdateStatus.value = '發現新版本 $tag，正在下載…';
+    final zip = File(_zipPathFor(tag));
+    final client = http.Client();
+    try {
+      final dl = await client.send(http.Request('GET', Uri.parse(url)));
+      if (dl.statusCode != 200) {
+        windowsUpdateStatus.value = null;
+        return '下載失敗（HTTP ${dl.statusCode}）';
+      }
+      final total = dl.contentLength ?? 0;
+      var got = 0;
+      final sink = zip.openWrite();
+      try {
+        await for (final chunk in dl.stream) {
+          sink.add(chunk);
+          got += chunk.length;
+          if (total > 0) {
+            windowsUpdateStatus.value = '正在下載新版本 $tag…${(got * 100 / total).floor()}%';
+          }
+        }
+      } finally {
+        await sink.close();
+      }
+      // 下載不完整就不要更新（避免裝到壞掉的檔案）
+      if ((total > 0 && got != total) || got < 1024 * 1024) {
+        windowsUpdateStatus.value = null;
+        return '下載不完整（$got / $total），這次先不更新';
+      }
+    } finally {
+      client.close();
     }
 
-    windowsUpdateStatus.value = '下載完成，正在存檔，即將重新啟動並更新…';
-    // 先把資料存完、推上雲端，再關掉 app
-    final flush = beforeUpdateRestart;
-    if (flush != null) {
-      try {
-        await flush().timeout(const Duration(seconds: 8));
-      } catch (_) {}
+    // 2. 在背景解壓到「新版」資料夾，確認有 exe
+    windowsUpdateStatus.value = '下載完成，正在解壓縮…';
+    await _cleanupStage();
+    await compute(_extractZip, [zip.path, _stageDir]);
+    if (!await File('$_stageDir\\$kExeName').exists()) {
+      windowsUpdateStatus.value = null;
+      return '新版 zip 裡沒有 $kExeName，這次先不更新';
     }
-    await Future<void>.delayed(const Duration(seconds: 1));
-    final exe = Platform.resolvedExecutable;
-    final appDir = File(exe).parent.path;
-    // 用 PowerShell 腳本更新（比 bat 穩：中文路徑不會亂碼、解壓縮快、全程寫紀錄）
-    // 紀錄檔：app 資料夾裡的 729_update_log.txt，更新卡住時看它就知道停在哪一步
-    final log = '$appDir\\729_update_log.txt';
-    String q(String s) => s.replaceAll("'", "''");
-    final ps1 = File('${tmp.path}\\update.ps1');
-    final script = [
-      r"$ErrorActionPreference = 'Stop'",
-      "\$log = '${q(log)}'",
-      r"function Log($m) { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $m) -Encoding UTF8 }",
-      "try {",
-      "  Log '開始更新到 $tag'",
-      "  \$exe = '${q(exe)}'",
-      "  \$stage = '${q('${tmp.path}\\new')}'",
-      // 1. 先解壓到暫存資料夾：zip 有問題就直接放棄，app 資料夾完全不會被動到
-      r"  Add-Type -AssemblyName System.IO.Compression",
-      r"  Add-Type -AssemblyName System.IO.Compression.FileSystem",
-      "  \$zip = [System.IO.Compression.ZipFile]::OpenRead('${q(zip.path)}')",
-      r"  $n = 0",
-      r"  try {",
-      r"    foreach ($e in $zip.Entries) {",
-      r"      $rel = $e.FullName -replace '/', '\'",
-      r"      if ($rel.EndsWith('\')) { continue }",
-      r"      $target = Join-Path $stage $rel",
-      r"      $dir = Split-Path $target -Parent",
-      r"      if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }",
-      r"      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)",
-      r"      $n++",
-      r"    }",
-      r"  } finally { $zip.Dispose() }",
-      r"  if (-not (Test-Path -LiteralPath (Join-Path $stage 'class_729.exe'))) { throw '新版 zip 裡沒有 class_729.exe' }",
-      "  Log (\"解壓到暫存資料夾完成，共 \" + \$n + \" 個檔案\")",
-      // 2. 等舊的 app 關掉（這個視窗，還有同一個資料夾開著的其他 729，最多 30 秒）
-      "  try { Wait-Process -Id $pid -Timeout 30 -ErrorAction SilentlyContinue } catch {}",
-      r"  for ($i = 0; $i -lt 30; $i++) {",
-      r"    $others = @(Get-Process -Name 'class_729' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })",
-      r"    if ($others.Count -eq 0) { break }",
-      r"    Start-Sleep -Seconds 1",
-      r"  }",
-      "  Start-Sleep -Milliseconds 800",
-      "  Log '舊版已關閉，開始覆蓋檔案'",
-      // 3. 蓋過舊檔（同一個資料夾、同一個 class_729.exe，所以桌面捷徑和工作列釘選都不用改）
-      "  \$dest = '${q(appDir)}'",
-      r"  $m = 0",
-      r"  $base = (Get-Item -LiteralPath $stage).FullName.TrimEnd('\')",
-      r"  foreach ($f in (Get-ChildItem -LiteralPath $base -Recurse -File)) {",
-      r"    $rel = $f.FullName.Substring($base.Length).TrimStart('\')",
-      r"    $target = Join-Path $dest $rel",
-      r"    $dir = Split-Path $target -Parent",
-      r"    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }",
-      // 檔案被占用時重試幾次
-      r"    for ($i = 0; $i -lt 20; $i++) { try { Copy-Item -LiteralPath $f.FullName -Destination $target -Force; break } catch { if ($i -eq 19) { throw }; Start-Sleep -Milliseconds 500 } }",
-      r"    $m++",
-      r"  }",
-      "  Log (\"覆蓋完成，共 \" + \$m + \" 個檔案\")",
-      "  Start-Process -FilePath '${q(exe)}' -WorkingDirectory '${q(appDir)}'",
-      "  Log '已重新打開 app'",
-      "} catch {",
-      r"  Log ('更新失敗：' + $_.Exception.Message)",
-      "  Start-Process -FilePath '${q(exe)}' -WorkingDirectory '${q(appDir)}'",
-      "}",
-    ].join('\r\n');
-    // 加 BOM，PowerShell 才會用 UTF-8 讀中文
-    await ps1.writeAsString('﻿$script\r\n');
-    await Process.start(
-      'powershell',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ps1.path],
-      mode: ProcessStartMode.detached,
-    );
-    exit(0);
+    await _readyFile.writeAsString(tag);
+
+    // 3. 等使用者按「重新啟動並更新」
+    windowsUpdateStatus.value = null;
+    windowsUpdateReady.value = tag;
+    return '新版 $tag 已準備好，按右下角「重新啟動並更新」';
   } catch (e) {
     windowsUpdateStatus.value = null;
     return '檢查更新失敗：$e';
   } finally {
     _running = false;
+  }
+}
+
+/// 按「重新啟動並更新」：存檔 → 打開新版的 exe 來換檔案 → 自己關掉
+Future<void> applyWindowsUpdate() async {
+  final tag = windowsUpdateReady.value;
+  if (tag == null) return;
+  final newExe = '$_stageDir\\$kExeName';
+  if (!File(newExe).existsSync()) {
+    windowsUpdateReady.value = null;
+    windowsUpdateStatus.value = '找不到解壓好的新版，請重新檢查更新';
+    return;
+  }
+  windowsUpdateStatus.value = '正在存檔，即將重新啟動並更新到 $tag…';
+  final flush = beforeUpdateRestart;
+  if (flush != null) {
+    try {
+      await flush().timeout(const Duration(seconds: 8));
+    } catch (_) {}
+  }
+  final appDir = File(Platform.resolvedExecutable).parent.path;
+  try {
+    await Process.start(
+      newExe,
+      ['--apply-update', '--target=$appDir', '--wait-pid=$pid', '--tag=$tag'],
+      workingDirectory: _stageDir,
+      mode: ProcessStartMode.detached,
+    );
+  } catch (e) {
+    windowsUpdateStatus.value = '更新程式開不起來：$e\n可以手動把「下載\\729更新」裡的 zip 解壓縮，蓋過 729 的資料夾';
+    return;
+  }
+  exit(0);
+}
+
+/// 新版的 exe 用 --apply-update 打開時跑這個（不開視窗）：
+/// 等舊版關掉 → 把自己這個資料夾的檔案複製到原本的資料夾 → 從原本的位置打開 729
+Future<void> runApplyUpdate(List<String> args) async {
+  String arg(String name) {
+    final prefix = '--$name=';
+    for (final a in args) {
+      if (a.startsWith(prefix)) return a.substring(prefix.length);
+    }
+    return '';
+  }
+
+  final target = arg('target');
+  final waitPid = int.tryParse(arg('wait-pid')) ?? 0;
+  final tag = arg('tag');
+  final logFile = File('$target\\729_update_log.txt');
+  void log(String m) {
+    try {
+      logFile.writeAsStringSync('${DateTime.now().toString().substring(0, 19)}  $m\r\n',
+          mode: FileMode.append, flush: true);
+    } catch (_) {}
+  }
+
+  try {
+    if (target.isEmpty || !Directory(target).existsSync()) throw '找不到原本的資料夾：$target';
+    log('開始更新到 $tag');
+    // 1. 等舊版關掉（最多 30 秒）
+    for (var i = 0; i < 60 && waitPid > 0 && await _isRunning(waitPid); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    log('舊版已關閉，開始覆蓋檔案');
+    // 2. 把新版資料夾的檔案全部複製過去（被占用就重試，最多 10 秒）
+    final src = File(Platform.resolvedExecutable).parent;
+    final base = src.path;
+    var count = 0;
+    for (final e in src.listSync(recursive: true, followLinks: false)) {
+      if (e is! File) continue;
+      final rel = e.path.substring(base.length + 1);
+      final dest = File('$target\\$rel');
+      dest.parent.createSync(recursive: true);
+      for (var i = 0;; i++) {
+        try {
+          e.copySync(dest.path);
+          break;
+        } catch (err) {
+          if (i >= 20) throw '複製 $rel 失敗：$err';
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        }
+      }
+      count++;
+    }
+    log('覆蓋完成，共 $count 個檔案');
+  } catch (e) {
+    log('更新失敗：$e');
+    try {
+      Directory(updateFolder).createSync(recursive: true);
+      _failFile.writeAsStringSync('$e');
+    } catch (_) {}
+  }
+  // 3. 從原本的位置打開 729（更新失敗也會打開舊版，不會整個不見）
+  try {
+    await Process.start('$target\\$kExeName', [], workingDirectory: target, mode: ProcessStartMode.detached);
+    log('已重新打開 729');
+  } catch (e) {
+    log('重新打開失敗：$e');
+  }
+  exit(0);
+}
+
+/// 某個 pid 的程式還在不在
+Future<bool> _isRunning(int id) async {
+  try {
+    final r = await Process.run('tasklist', ['/FI', 'PID eq $id', '/NH']);
+    return r.stdout.toString().contains(' $id ');
+  } catch (_) {
+    return false;
   }
 }

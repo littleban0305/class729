@@ -181,7 +181,51 @@ class AppState extends ChangeNotifier {
   List<ClassPhoto> classPhotos = [];
   List<WeeklySelection> weeklySelections = [];
   String lateThreshold = '07:30';
-  DateTime get reminderNow => testNow ?? DateTime.now();
+  /// 729 v2：測試時間不再定住——從設定的時刻開始照常往前走；設定後 1 小時自動關閉。
+  /// testNow 是「測試開始的假時刻」（會同步）；這台裝置第一次看到這個值的真實時間記在 _testSeenAt。
+  static const testTimeLimit = Duration(hours: 1);
+  String? _testSeenValue;
+  DateTime? _testSeenAt;
+  bool _testExpiring = false;
+
+  DateTime _testStartedAt(DateTime t) {
+    final key = t.toIso8601String();
+    if (_testSeenValue != key || _testSeenAt == null) {
+      _testSeenValue = key;
+      _testSeenAt = DateTime.now();
+    }
+    return _testSeenAt!;
+  }
+
+  /// 測試時間現在有沒有在用（給大屏角落的「測試時間中」標示）
+  bool get testTimeActive {
+    final t = testNow;
+    return t != null && DateTime.now().difference(_testStartedAt(t)) <= testTimeLimit;
+  }
+
+  DateTime get reminderNow {
+    final t = testNow;
+    if (t == null) return DateTime.now();
+    final elapsed = DateTime.now().difference(_testStartedAt(t));
+    if (elapsed > testTimeLimit) {
+      _expireTestNow();
+      return DateTime.now();
+    }
+    return t.add(elapsed);
+  }
+
+  /// 超過 1 小時：自動恢復系統時間（教師後台會順便同步給大屏）
+  void _expireTestNow() {
+    if (_testExpiring) return;
+    _testExpiring = true;
+    scheduleMicrotask(() async {
+      try {
+        if (testNow != null) await setTestNow(null);
+      } finally {
+        _testExpiring = false;
+      }
+    });
+  }
 
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -265,7 +309,12 @@ class AppState extends ChangeNotifier {
     darkMode = prefs.getBool(_darkModeKey) ?? false;
     _loadSyncBases(prefs);
     final testNowRaw = prefs.getString(_testNowKey);
-    testNow = testNowRaw == null ? null : DateTime.tryParse(testNowRaw);
+    // 729 v2：重開軟體就關掉測試時間（忘記關也不會一直卡著）；教師後台會在下次同步時通知大屏
+    testNow = null;
+    if (testNowRaw != null) {
+      await prefs.remove(_testNowKey);
+      if (deviceRole == 'teacher') unawaited(_save());
+    }
 
     if (reminderRaw != null) {
       reminders = (jsonDecode(reminderRaw) as List)
@@ -444,7 +493,8 @@ class AppState extends ChangeNotifier {
       var changed = false;
       for (final item in items) {
         final id = item['id'] as String? ?? '';
-        if (id.isEmpty || studentRecords.any((record) => record.id == id)) continue;
+        // 被「全部刪除」清掉的紀錄：雲端還沒刪完前不要又收回來
+        if (id.isEmpty || _clearedRecordIds.contains(id) || studentRecords.any((record) => record.id == id)) continue;
         studentRecords.insert(0, StudentRecord.fromJson(item));
         changed = true;
       }
@@ -453,6 +503,16 @@ class AppState extends ChangeNotifier {
         unawaited(_save());
       }
     });
+    // 729 v2：順便封存送件匣（超過 30 天、已經收進紀錄的送件刪掉，送件匣才不會越來越大）
+    final keepIds = {for (final record in studentRecords) record.id};
+    final archiveClassId = classId;
+    unawaited(() async {
+      try {
+        await cloud.archiveOldRegistrations(archiveClassId, keepIds);
+      } catch (error) {
+        debugPrint('[AppState] archiveOldRegistrations failed: $error');
+      }
+    }());
   }
 
   @override
@@ -795,14 +855,24 @@ class AppState extends ChangeNotifier {
   }
 
   /// Pulls the latest cloud snapshot and overwrites local data (last-write-wins).
-  Future<String?> pullFromCloud() async {
+  /// 從雲端下載教師資料。
+  /// overwriteLocal = true（「從雲端下載並覆蓋本機」按鈕）：整份以雲端為準。
+  /// overwriteLocal = false（教師後台打開時）：只套用雲端真的變過的欄位；
+  /// 這台還沒推上去的修改（例如換完座位馬上關軟體）保留下來並補推上去，不會被雲端的舊版本蓋掉。
+  Future<String?> pullFromCloud({bool overwriteLocal = true}) async {
     if (classId.isEmpty) return '請先設定班級代碼';
     final authError = await AuthService().ensureFirebaseSession();
     if (authError != null) return '教師雲端登入失敗：$authError';
     final data = await cloud.fetchState(classId);
     if (data == null) return '雲端還沒有這個班級的資料';
-    _privBase = null; // 整份以雲端為準
+    if (overwriteLocal || _privBase == null) {
+      _privBase = null; // 整份以雲端為準
+      await _applyPrivateForTeacher(data);
+      return null;
+    }
     await _applyPrivateForTeacher(data);
+    // 上次沒推完的本機修改：現在補推（只推有變的欄位）
+    await _save();
     return null;
   }
 
@@ -1094,6 +1164,8 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setTestNow(DateTime? value) async {
+    // 重新套用測試時間（就算跟上次一樣）：1 小時重新計算
+    if (value != null) _testSeenValue = null;
     testNow = value;
     // 只有教師後台的測試時間要推給大屏；大屏自己改的不上傳
     await _save(syncCloud: deviceRole == 'teacher');
@@ -1642,6 +1714,39 @@ class AppState extends ChangeNotifier {
     }
     await _save();
     notifyListeners();
+  }
+
+  /// 被「全部刪除」清掉的紀錄 id（接收送件匣時跳過，避免刪了又被收回來）
+  final Set<String> _clearedRecordIds = {};
+
+  /// 729 v2：一鍵清空蓋章紀錄（蓋章／扣章／兌換）；[resetScores] = 同時把大家的章數歸零。回傳刪掉幾筆。
+  /// 不乖、遲到等其他登記不會刪。
+  Future<int> clearStampRecords({bool resetScores = false}) async {
+    const types = {'蓋章', '扣章', '兌換'};
+    final removed = [for (final r in studentRecords) if (types.contains(r.type)) r.id];
+    _clearedRecordIds.addAll(removed);
+    studentRecords.removeWhere((r) => types.contains(r.type));
+    if (resetScores) {
+      for (final seat in seats) {
+        seat.score = 0;
+      }
+    }
+    await _save();
+    notifyListeners();
+    // 送件匣裡的也刪掉，不然教師後台會再把它們收回來
+    if (cloudSyncEnabled && classId.isNotEmpty) {
+      for (var i = 0; i < removed.length; i += 20) {
+        await Future.wait([
+          for (final id in removed.skip(i).take(20))
+            () async {
+              try {
+                await cloud.deleteRegistration(classId, id);
+              } catch (_) {}
+            }(),
+        ]);
+      }
+    }
+    return removed.length;
   }
 
   Future<void> updateStudentRecord(String id, {required String type, required String note}) async {

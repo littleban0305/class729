@@ -24,10 +24,12 @@ if exist "%SystemRoot%\System32\vcruntime140_1.dll" copy /y "%SystemRoot%\System
 echo [729] 4/5 Zipping to dist\729.zip ...
 if exist "dist\729.zip" del "dist\729.zip"
 powershell -NoProfile -Command "Compress-Archive -Path 'dist\729\*' -DestinationPath 'dist\729.zip'"
+rem version.txt: the app reads this to check for updates (no GitHub API limit)
+(echo %VER%)>"dist\version.txt"
 echo [729] 5/5 Uploading to GitHub Releases...
 where gh >nul 2>&1
 if errorlevel 1 goto manual
-gh release create "v%VER%" "dist\729.zip" -R littleban0305/class729-updater --title "v%VER%" --notes "729 v%VER%"
+gh release create "v%VER%" "dist\729.zip" "dist\version.txt" -R littleban0305/class729-updater --title "v%VER%" --notes "729 v%VER%"
 if errorlevel 1 goto uploadfail
 echo.
 echo DONE! School PC will auto-update to v%VER% next time the app opens.
@@ -38,7 +40,7 @@ exit /b 0
 echo GitHub CLI (gh) not installed. Upload manually:
 echo   1. Browser will open the "new release" page
 echo   2. Tag: v%VER%
-echo   3. Drag dist\729.zip in, then click Publish release
+echo   3. Drag dist\729.zip AND dist\version.txt in, then click Publish release
 start "" "https://github.com/littleban0305/class729-updater/releases/new"
 explorer "dist"
 pause

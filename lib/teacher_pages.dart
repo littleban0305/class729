@@ -400,6 +400,49 @@ class _RegistrationRecordsPageState extends State<RegistrationRecordsPage> {
     if (mounted) setState(() {});
   }
 
+  /// 729 v2：一鍵刪除所有蓋章紀錄（重置用）
+  Future<void> _clearAll() async {
+    final count = widget.state.studentRecords.where((r) => _types.contains(r.type)).length;
+    var resetScores = true;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('刪除全部蓋章紀錄？'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('會刪掉 $count 筆蓋章／扣章／兌換紀錄，刪了不能復原。\n每個人的「累積扣章」也會一起歸零。\n（不乖、遲到等登記不會刪）'),
+              const SizedBox(height: 12),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: resetScores,
+                onChanged: (v) => setDialogState(() => resetScores = v ?? false),
+                title: const Text('所有同學的章數也一起歸零'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              style: TextButton.styleFrom(foregroundColor: Theme.of(dialogContext).colorScheme.error),
+              child: const Text('全部刪除'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return;
+    final removed = await widget.state.clearStampRecords(resetScores: resetScores);
+    if (!mounted) return;
+    setState(() => selectedId = null);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已刪除 $removed 筆蓋章紀錄${resetScores ? '，章數已歸零' : ''}')),
+    );
+  }
+
   Future<bool> _deleteRecord(StudentRecord record) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -590,6 +633,13 @@ class _RegistrationRecordsPageState extends State<RegistrationRecordsPage> {
               const Expanded(
                 child: Text('蓋章紀錄', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
               ),
+              OutlinedButton.icon(
+                onPressed: _clearAll,
+                style: OutlinedButton.styleFrom(foregroundColor: scheme.error),
+                icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+                label: const Text('全部刪除'),
+              ),
+              const SizedBox(width: 8),
               FilledButton.icon(
                 onPressed: _openAddDialog,
                 icon: const Icon(Icons.add, size: 18),
@@ -1321,12 +1371,6 @@ class OverviewPage extends StatelessWidget {
     final lessons = state.scheduleEntries.where((e) => e.weekday == now.weekday - 1).toList()
       ..sort((a, b) => a.lesson.compareTo(b.lesson));
     final progress = students.isEmpty ? 0.0 : (signedNumbers.length / students.length).clamp(0.0, 1.0);
-    // 累積扣章快滿 5 個（4 個以上）的同學
-    final warn = [
-      for (final s in students)
-        (s, state.studentRecords.where((r) => r.studentNumber == s.number && r.type == '扣章').length)
-    ].where((e) => e.$2 >= 4).toList()
-      ..sort((a, b) => b.$2.compareTo(a.$2));
     final notice = state.teacherNotice;
 
     return LayoutBuilder(
@@ -1335,10 +1379,9 @@ class OverviewPage extends StatelessWidget {
         final isMobile = width < 600;
         final pad = isMobile ? 12.0 : 24.0;
         final inner = width - pad * 2;
-        final statCols = inner >= 900 ? 4 : 2;
+        final statCols = inner >= 900 ? 3 : 2;
         final statWidth = (inner - 12 * (statCols - 1)) / statCols;
         final twoCol = inner >= 760;
-        final panelWidth = twoCol ? (inner - 12) / 2 : inner;
 
         return ListView(
           padding: EdgeInsets.fromLTRB(pad, 0, pad, pad),
@@ -1371,21 +1414,13 @@ class OverviewPage extends StatelessWidget {
                   child: _StatTile(
                       label: '本週登記', value: '${weekRecords.length}', suffix: '筆', color: const Color(0xFFDCEBFF)),
                 ),
-                SizedBox(
-                  width: statWidth,
-                  child: _StatTile(
-                      label: '快滿 5 個扣章', value: '${warn.length}', suffix: '人', color: const Color(0xFFBAE8E8)),
-                ),
               ],
             ),
             const SizedBox(height: 12),
-            Wrap(
-              spacing: 12,
-              runSpacing: 12,
-              children: [
-                SizedBox(
-                  width: panelWidth,
-                  child: _Panel(
+            // 一排兩塊、同一排一樣高（不會有坑洞）；大屏通知自己一整排；窄的時候直排
+            Builder(
+              builder: (context) {
+                final missingPanel = _Panel(
                     title: '尚未簽到',
                     color: const Color(0xFFFFF8D6),
                     trailing: '${missing.length} 人',
@@ -1409,11 +1444,8 @@ class OverviewPage extends StatelessWidget {
                                     ),
                                 ],
                               ),
-                  ),
-                ),
-                SizedBox(
-                  width: panelWidth,
-                  child: _Panel(
+                  );
+                final recentPanel = _Panel(
                     title: '最近登記',
                     color: const Color(0xFFEAF3FF),
                     child: recent.isEmpty
@@ -1428,11 +1460,8 @@ class OverviewPage extends StatelessWidget {
                                 ),
                             ],
                           ),
-                  ),
-                ),
-                SizedBox(
-                  width: panelWidth,
-                  child: _Panel(
+                  );
+                final lessonPanel = _Panel(
                     title: '今日課表',
                     color: const Color(0xFFF1FAFA),
                     child: lessons.isEmpty
@@ -1447,11 +1476,8 @@ class OverviewPage extends StatelessWidget {
                                 ),
                             ],
                           ),
-                  ),
-                ),
-                SizedBox(
-                  width: panelWidth,
-                  child: _Panel(
+                  );
+                final diaryPanel = _Panel(
                     title: '今日聯絡簿',
                     color: const Color(0xFFFFF0F5),
                     child: diary.isEmpty
@@ -1466,40 +1492,37 @@ class OverviewPage extends StatelessWidget {
                                 ),
                             ],
                           ),
-                  ),
-                ),
-                SizedBox(
-                  width: panelWidth,
-                  child: _Panel(
-                    title: '扣章警示',
-                    trailing: '累積 4 個以上',
-                    color: const Color(0xFFFFF0F5),
-                    child: warn.isEmpty
-                        ? const _EmptyText('目前沒有人快滿 5 個')
-                        : Column(
-                            children: [
-                              for (final w in warn.take(8))
-                                _ListLine(
-                                  leading: '${w.$1.number} ${w.$1.name}',
-                                  middle: w.$2 >= 5 ? '已滿 5 個，要懲罰' : '再 1 個就滿 5 個',
-                                  trailing: '${w.$2} 個',
-                                ),
-                            ],
-                          ),
-                  ),
-                ),
-                SizedBox(
-                  width: panelWidth,
-                  child: _Panel(
+                  );
+                final noticePanel = _Panel(
                     title: '大屏通知',
                     trailing: '${activeReminders.length} 則提醒進行中',
                     color: const Color(0xFFFFF8D6),
                     child: notice == null
                         ? const _EmptyText('目前沒有即時通知')
                         : Text(notice.text, maxLines: 4, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 15)),
-                  ),
-                ),
-              ],
+                  );
+                Widget pair(Widget a, Widget b) => twoCol
+                    ? IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [Expanded(child: a), const SizedBox(width: 12), Expanded(child: b)],
+                        ),
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [a, const SizedBox(height: 12), b],
+                      );
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    pair(missingPanel, recentPanel),
+                    const SizedBox(height: 12),
+                    pair(lessonPanel, diaryPanel),
+                    const SizedBox(height: 12),
+                    noticePanel,
+                  ],
+                );
+              },
             ),
           ],
         );

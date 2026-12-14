@@ -1,13 +1,55 @@
 rules_version = '2';
 
+// 729 v2 Firestore 規則
+// - classSecrets/{classId}：加入碼（joinKey: string），任何 App 都讀不到，只拿來比對
+// - classes/{classId}/members/{uid}：已加入這個班級的裝置（輸入正確加入碼才建立得了）
+// - classes/{classId}/**：必須是這班的成員才能讀寫
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    // 允許已登入（含匿名登入）使用者讀寫 classes 層下所有 nested path，
-    // 可覆蓋目前 app 的 classes/{classId}、classes/{classId}/private/state 等路徑。
-    match /classes/{classId}/{document=**} {
-      allow read, write: if request.auth != null;
+
+    function signedIn() {
+      return request.auth != null;
     }
 
+    function secretPath(classId) {
+      return /databases/$(database)/documents/classSecrets/$(classId);
+    }
+
+    function isMember(classId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/classes/$(classId)/members/$(request.auth.uid));
+    }
+
+    // 加入碼：完全不給 App 讀寫
+    match /classSecrets/{classId} {
+      allow read, write: if false;
+    }
+
+    match /classes/{classId} {
+      // 班級主文件（公開資料）
+      allow get, create, update: if isMember(classId);
+      allow list, delete: if false;
+
+      // 成員登記：只能建立自己的那一份，而且加入碼要對
+      match /members/{uid} {
+        allow get: if signedIn() && request.auth.uid == uid;
+        allow create: if signedIn()
+          && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['joinKey', 'joinedAt'])
+          && request.resource.data.joinKey is string
+          && exists(secretPath(classId))
+          && request.resource.data.joinKey == get(secretPath(classId)).data.joinKey;
+        allow list, update, delete: if false;
+      }
+
+      // 其他子集合（private、records、submissions、events、ratings、chat…）
+      match /{sub}/{rest=**} {
+        allow read, write: if sub != 'members' && isMember(classId);
+      }
+    }
+
+    // 其他所有路徑一律拒絕
     match /{document=**} {
       allow read, write: if false;
     }

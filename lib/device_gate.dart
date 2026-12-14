@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -22,6 +24,7 @@ import 'main.dart'
         BigScreenPageFrame,
         BigScreenSeatGrid,
         showPinEntryDialog,
+        showPinSetupDialog,
         showSettingsWindow,
         showSettingsWindowAfterPin,
         ProjectedTextOverlay,
@@ -168,6 +171,29 @@ class _BigScreenDeviceShellState extends State<BigScreenDeviceShell> {
     AppIcons.book,
   ];
 
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _askPinIfMissing());
+  }
+
+  /// 第一次進大屏、還沒有 PIN 碼：先設定 PIN 碼（不能跳過），不然之後退出和設定都按不了。
+  /// 有開雲端的話先等一下雲端資料，免得教師後台已經設過、只是還沒同步下來。
+  Future<void> _askPinIfMissing() async {
+    if (widget.preview || kIsWeb) return;
+    bool missing() => widget.state.bigScreenExitPinLength == null;
+    if (!missing()) return;
+    if (widget.state.cloudSyncEnabled && widget.state.classId.trim().isNotEmpty) {
+      for (var i = 0; i < 10 && missing() && widget.state.lastCloudSyncAt == null; i++) {
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
+      if (widget.state.lastCloudSyncAt == null) return; // 連不上雲端：等按退出／設定時再設定
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+    if (!mounted || !missing()) return;
+    await showPinSetupDialog(context, widget.state, force: true);
+  }
+
   Future<void> _go(int value) async {
     // 進入蓋章頁要先輸入管理者 PIN 碼
     if (value == BigScreenPages.registration && page != value) {
@@ -263,6 +289,8 @@ class _BigScreenDeviceShellState extends State<BigScreenDeviceShell> {
                 notificationButton: NotificationBell(state: widget.state, target: 'bigscreen'),
               ),
             ),
+            // 測試時間開著：左下角顯示小標示
+            Positioned(left: 16, bottom: 16, child: _TestTimeBadge(state: widget.state)),
             // 教師評分：下課那一瞬間跳出
             Positioned.fill(child: LessonRatingWatcher(state: widget.state, bringToFront: !preview)),
             // 下課後自動打開下一節的教材資料夾（看不見）；預覽時不開
@@ -273,6 +301,59 @@ class _BigScreenDeviceShellState extends State<BigScreenDeviceShell> {
         ),
       ),
     ),
+    );
+  }
+}
+
+/// 729 v2：測試時間開著時，大屏左下角顯示「測試時間中」和目前的測試時刻（一眼就知道不是真的時間）
+class _TestTimeBadge extends StatefulWidget {
+  final AppState state;
+  const _TestTimeBadge({required this.state});
+
+  @override
+  State<_TestTimeBadge> createState() => _TestTimeBadgeState();
+}
+
+class _TestTimeBadgeState extends State<_TestTimeBadge> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (mounted) setState(() {});
+    });
+    widget.state.addListener(_refresh);
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    widget.state.removeListener(_refresh);
+    super.dispose();
+  }
+
+  void _refresh() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.state.testTimeActive) return const SizedBox.shrink();
+    final now = widget.state.reminderNow;
+    final hm = '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+    return IgnorePointer(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        decoration: BoxDecoration(
+          color: const Color(0xE6FFC400),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Text(
+          '測試時間中 $hm',
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Color(0xFF272343)),
+        ),
+      ),
     );
   }
 }
@@ -644,32 +725,81 @@ class _BigScreenAttendancePageState extends State<BigScreenAttendancePage> {
   }
 }
 
+/// 729 v2：先加入班級（驗證加入碼），成功才儲存班級代碼。成功回傳 null，失敗回傳錯誤文字。
+Future<String?> joinThenSetClassId(AppState state, String code, String joinKey) async {
+  final id = code.trim();
+  if (id.isNotEmpty && kFirebaseConfigured && firebaseRuntimeReady) {
+    final error = await state.cloud.joinClass(id, joinKey).timeout(
+          const Duration(seconds: 15),
+          onTimeout: () => '連線逾時（15 秒）',
+        );
+    if (error != null) return error;
+  }
+  await state.setClassId(id);
+  return null;
+}
+
 Future<void> showDeviceSettingsDialog(BuildContext context, AppState state) async {
   final controller = TextEditingController(text: state.classId);
+  final joinKeyController = TextEditingController();
+  String? error;
+  bool busy = false;
   await showDialog<void>(
     context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('大屏裝置設定'),
-      content: TextField(
-        controller: controller,
-        decoration: const InputDecoration(labelText: '班級代碼（與教師端相同才能同步）'),
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext, setDialogState) => AlertDialog(
+        title: const Text('大屏裝置設定'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: controller,
+              decoration: const InputDecoration(labelText: '班級代碼（與教師端相同才能同步）'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: joinKeyController,
+              decoration: const InputDecoration(labelText: '加入碼（這台第一次加入時才需要）'),
+            ),
+            if (error != null) ...[
+              const SizedBox(height: 10),
+              Text(error!, style: TextStyle(color: Theme.of(dialogContext).colorScheme.error)),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: busy
+                ? null
+                : () async {
+                    setDialogState(() {
+                      busy = true;
+                      error = null;
+                    });
+                    final result = await joinThenSetClassId(state, controller.text, joinKeyController.text);
+                    if (!dialogContext.mounted) return;
+                    if (result == null) {
+                      Navigator.pop(dialogContext);
+                    } else {
+                      setDialogState(() {
+                        busy = false;
+                        error = result;
+                      });
+                    }
+                  },
+            child: Text(busy ? '連線中…' : '儲存'),
+          ),
+        ],
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(dialogContext),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () async {
-            await state.setClassId(controller.text.trim());
-            if (dialogContext.mounted) Navigator.pop(dialogContext);
-          },
-          child: const Text('儲存'),
-        ),
-      ],
     ),
   );
   controller.dispose();
+  joinKeyController.dispose();
 }
 
 class TeacherPinGate extends StatefulWidget {
@@ -708,7 +838,8 @@ class _TeacherPinGateState extends State<TeacherPinGate> {
     if (widget.state.cloudSyncEnabled && widget.state.classId.trim().isNotEmpty) {
       try {
         // 最多等 15 秒，連不上就顯示錯誤，不要一直轉圈
-        final result = await widget.state.pullFromCloud().timeout(
+        // 打開時不要整份覆蓋本機（上次還沒推上去的修改會被蓋掉，例如換座位）
+        final result = await widget.state.pullFromCloud(overwriteLocal: false).timeout(
               const Duration(seconds: 15),
               onTimeout: () => '連線逾時（15 秒）',
             );
@@ -967,6 +1098,7 @@ class CloudDevicePage extends StatefulWidget {
 
 class _CloudDevicePageState extends State<CloudDevicePage> {
   late final TextEditingController classIdController;
+  final joinKeyController = TextEditingController();
   String? message;
   bool busy = false;
 
@@ -979,6 +1111,7 @@ class _CloudDevicePageState extends State<CloudDevicePage> {
   @override
   void dispose() {
     classIdController.dispose();
+    joinKeyController.dispose();
     super.dispose();
   }
 
@@ -1047,23 +1180,44 @@ class _CloudDevicePageState extends State<CloudDevicePage> {
                   labelText: '班級代碼（大屏裝置需輸入相同代碼）',
                 ),
               );
+              final joinKeyEditor = TextField(
+                controller: joinKeyController,
+                decoration: const InputDecoration(
+                  labelText: '加入碼（這台第一次加入時才需要）',
+                ),
+              );
               final save = FilledButton(
-                onPressed: () async {
-                  await widget.state.setClassId(classIdController.text.trim());
-                  await widget.state.setDeviceRole(widget.state.deviceRole);
-                  widget.state.cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
-                  setState(() => message = '班級代碼已儲存');
-                },
+                onPressed: busy
+                    ? null
+                    : () async {
+                        setState(() {
+                          busy = true;
+                          message = null;
+                        });
+                        final error = await joinThenSetClassId(
+                            widget.state, classIdController.text, joinKeyController.text);
+                        if (error == null) {
+                          await widget.state.setDeviceRole(widget.state.deviceRole);
+                          widget.state.cloudSyncEnabled = kFirebaseConfigured && firebaseRuntimeReady;
+                        }
+                        if (!mounted) return;
+                        setState(() {
+                          busy = false;
+                          message = error ?? '班級代碼已儲存';
+                        });
+                      },
                 child: const Text('儲存代碼'),
               );
               return compact
                   ? Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [editor, const SizedBox(height: 10), save],
+                      children: [editor, const SizedBox(height: 10), joinKeyEditor, const SizedBox(height: 10), save],
                     )
                   : Row(
                       children: [
                         Expanded(child: editor),
+                        const SizedBox(width: 12),
+                        Expanded(child: joinKeyEditor),
                         const SizedBox(width: 12),
                         save,
                       ],
@@ -1115,24 +1269,37 @@ class WebTeacherEntry extends StatefulWidget {
 
 class _WebTeacherEntryState extends State<WebTeacherEntry> {
   final _code = TextEditingController();
+  final _joinKey = TextEditingController();
   bool _busy = false;
+  String? _joinError;
 
   @override
   void dispose() {
     _code.dispose();
+    _joinKey.dispose();
     super.dispose();
   }
 
   Future<void> _submit() async {
     final code = _code.text.trim();
     if (code.isEmpty || _busy) return;
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _joinError = null;
+    });
+    String? error;
     try {
-      await widget.state.setClassId(code).timeout(const Duration(seconds: 15));
+      // 729 v2：先用加入碼加入班級，成功才存班級代碼
+      error = await joinThenSetClassId(widget.state, code, _joinKey.text).timeout(const Duration(seconds: 30));
     } catch (_) {
       // 逾時也沒關係，班級代碼已經存好，下一頁會再讀一次並顯示錯誤
     }
-    if (mounted) setState(() => _busy = false);
+    if (mounted) {
+      setState(() {
+        _busy = false;
+        _joinError = error;
+      });
+    }
   }
 
   @override
@@ -1165,6 +1332,18 @@ class _WebTeacherEntryState extends State<WebTeacherEntry> {
                     decoration: const InputDecoration(labelText: '班級代碼'),
                     onSubmitted: (_) => _submit(),
                   ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _joinKey,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 18),
+                    decoration: const InputDecoration(labelText: '加入碼（這台第一次加入時才需要）'),
+                    onSubmitted: (_) => _submit(),
+                  ),
+                  if (_joinError != null) ...[
+                    const SizedBox(height: 10),
+                    Text(_joinError!, textAlign: TextAlign.center, style: TextStyle(color: scheme.error)),
+                  ],
                   const SizedBox(height: 16),
                   SizedBox(
                     height: 56,
